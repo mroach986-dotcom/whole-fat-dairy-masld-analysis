@@ -1,0 +1,8387 @@
+---
+title: "MASLD WHOLE DAIRY STUDY"
+output: html_document
+date: "2026-10-02"
+---
+
+# Reproducible analysis code
+
+This capsule provides the analysis code used for the clinical, dietary, beverage, plasma C15:0, adherence, and exploratory MRI-PDFF analyses reported in the manuscript.
+
+Participant-level source data are not included in the public capsule for participant privacy. Researchers who obtain authorized access to the underlying data can reproduce the analyses by placing the required source files in the /data directory using the filenames specified in the analysis script.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(lme4)
+library(lmerTest)
+library(emmeans)
+library(broom)
+```
+
+Data import
+
+```{r import-clinical}
+N12_data <- read.csv("/data/N12_clinical_data.csv"
+)
+
+N12_data <- N12_data %>%
+  mutate(
+    across(
+      c(BF.Pct.V1, BF.Pct.V2, BF.Pct.V3),
+      ~ as.numeric(str_remove(.x, "%")) / 100
+    )
+  )
+```
+
+
+```{r import-ndsr}
+NDSR_raw <- read_excel(
+  "/data/N12_NDSR_data.xlsx",
+  sheet = "File 4",
+  skip = 1
+)
+
+dairy_raw <- read_excel(
+  "/data/N12_NDSR_data.xlsx",
+  sheet = "Dairy Consumption",
+  skip = 1
+)
+```
+
+```{r import-beverages}
+bev_data <- read_excel(
+  "/data/N12_beverages.xlsx",
+  sheet = "BEVQ+AUDITC"
+) %>%
+  rename(
+    Subject.ID = `Subject ID`
+  )
+```
+
+
+```{r}
+# ==========================================
+# SCORE RAW BEVQ DATA
+# ==========================================
+
+bev_frequency <- function(x) {
+  case_when(
+    x == "Never" ~ 0,
+    x == "1 time per week" ~ 1,
+    x == "2-3 times per week" ~ 2.5,
+    x == "4-6 times per week" ~ 5,
+    x == "1 time per day" ~ 7,
+    x == "2+ times per day" ~ 14,
+    x == "3+ times per day" ~ 21,
+    TRUE ~ NA_real_
+  )
+}
+
+bev_ounces <- function(x) {
+  case_when(
+    x == "Less than 6 fl oz (3/4 cup)" ~ 4,
+    x == "8 fl oz (1 cup)" ~ 8,
+    x == "12 fl oz (1 1/2 cups)" ~ 12,
+    x == "16 fl oz (2 cups)" ~ 16,
+    TRUE ~ NA_real_
+  )
+}
+
+bev_total <- function(freq, amount) {
+  ifelse(
+    freq == "Never",
+    0,
+    bev_frequency(freq) * bev_ounces(amount)
+  )
+}
+
+bev_data <- bev_data %>%
+  mutate(
+    Fruit_Juice_total = bev_total(
+      `100% Fruit Juice...5`,
+      `100% Fruit Juice...22`
+    ),
+
+    Sweetened_Juice_Beverage_total = bev_total(
+      `Sweetened Juice Beverage...6`,
+      `Sweetened Juice Beverage...23`
+    ),
+
+    Whole_Milk_total = bev_total(
+      `Whole Milk...7`,
+      `Whole Milk...24`
+    ),
+
+    Reduced_Fat_Milk_total = bev_total(
+      `Reduced Fat Milk...8`,
+      `Reduced Fat Milk...25`
+    ),
+
+    Low_Fat.Fat_Free_Milk_total = bev_total(
+      `Low Fat/Fat Free Milk...9`,
+      `Low Fat/Fat Free Milk...26`
+    ),
+
+    Soft_Drinks_total = bev_total(
+      `Soft Drinks...10`,
+      `Soft Drinks...27`
+    ),
+
+    Sweet_Tea_total = bev_total(
+      `Sweetened Tea...12`,
+      `Sweetened Tea...29`
+    ),
+
+    Energy_Drinks_total = bev_total(
+      `Energy & Sports Drinks (Red Bull, Rockstar, Gatorade, Powerade)...18`,
+      `Energy & Sports Drinks (Red Bull, Rockstar, Gatorade, Powerade)...35`
+    ),
+
+    Sugar_Sweetened_Beverage_Total = rowSums(
+      across(
+        c(
+          Sweetened_Juice_Beverage_total,
+          Soft_Drinks_total,
+          Sweet_Tea_total,
+          Energy_Drinks_total
+        )
+      ),
+      na.rm = TRUE
+    )
+  )
+
+bev_data %>%
+  select(
+    Subject.ID,
+    Visit,
+    Sugar_Sweetened_Beverage_Total
+  ) %>%
+  slice(1:10)
+
+```
+
+```{r}
+bev_data %>%
+  select(
+    Subject.ID,
+    Visit,
+    Sugar_Sweetened_Beverage_Total
+  ) %>%
+  slice(1:10)
+```
+
+
+
+```{r}
+# ==========================================
+# PLASMA C15:0 DATA
+# ==========================================
+
+pfa_raw <- read_excel(
+  "/data/N12_plasma_fatty_acids.xlsx",
+  sheet = "N12 PFA",
+  col_names = FALSE
+)
+
+c15_long <- tibble(
+  Study.ID = paste0(
+    "N",
+    as.character(unlist(pfa_raw[1, 2:61]))
+  ),
+  Visit = as.character(
+    unlist(pfa_raw[2, 2:61])
+  ),
+  C15 = as.numeric(
+    unlist(pfa_raw[10, 2:61])
+  )
+) %>%
+  mutate(
+    StudyVisit = case_when(
+      Visit == "Screening" ~ "V1",
+      Visit == "Wk 12" ~ "V2",
+      Visit == "Wk 24" ~ "V3",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  select(
+    Study.ID,
+    StudyVisit,
+    C15
+  )
+
+c15_wide <- c15_long %>%
+  pivot_wider(
+    names_from = StudyVisit,
+    values_from = C15,
+    names_prefix = "C15_"
+  ) %>%
+  rename(
+    V1_C15 = C15_V1,
+    V2_C15 = C15_V2,
+    V3_C15 = C15_V3
+  )
+
+N12_data <- N12_data %>%
+  left_join(
+    c15_wide,
+    by = "Study.ID"
+  )
+
+N12_data %>%
+  select(
+    Study.ID,
+    V1_C15,
+    V2_C15,
+    V3_C15
+  )
+```
+
+
+```{r import-compliance}
+compliance_file <- "/data/N12_dairy_compliance_logs.xlsx"
+
+excel_sheets(compliance_file)
+```
+
+## Build 84-day compliance dataset
+
+```{r build-compliance-dataset}
+## Build compliance dataset
+compliance_sheets <- excel_sheets(compliance_file)
+
+compliance_raw <- lapply(
+  compliance_sheets,
+  function(sheet_name) {
+
+    read_excel(
+      compliance_file,
+      sheet = sheet_name,
+      col_types = "text"
+    ) %>%
+      select(
+        Date,
+        Yogurt,
+        Milk,
+        Goal,
+        `Dairy Servings`,
+        Week
+      ) %>%
+      mutate(
+        Participant_ID = sheet_name
+      )
+  }
+) %>%
+  bind_rows()
+
+dim(compliance_raw)
+```
+
+
+
+## Clean and restrict compliance data to 84 intervention days
+
+```{r clean-compliance-data}
+compliance_84 <- compliance_raw %>%
+  mutate(
+    Date = as.Date(as.numeric(Date), origin = "1899-12-30"),
+    Yogurt = suppressWarnings(as.numeric(Yogurt)),
+    Milk = suppressWarnings(as.numeric(Milk)),
+    `Dairy Servings` = suppressWarnings(as.numeric(`Dairy Servings`)),
+    Week = suppressWarnings(as.numeric(Week))
+  ) %>%
+  group_by(Participant_ID) %>%
+  arrange(Date, .by_group = TRUE) %>%
+  mutate(
+    Intervention_Day = row_number()
+  ) %>%
+  filter(Intervention_Day <= 84) %>%
+  ungroup()
+
+dim(compliance_84)
+```
+
+## Derive daily adherence measures
+
+```{r derive-daily-adherence}
+compliance_84 <- compliance_84 %>%
+  mutate(
+    Complete_Day_Flag = if_else(
+      !is.na(Yogurt) & !is.na(Milk),
+      1L,
+      0L
+    ),
+
+    Total_Dairy_Servings = if_else(
+      Complete_Day_Flag == 1,
+      Yogurt + Milk,
+      NA_real_
+    ),
+
+    Meets_2.5_Target_Flag = if_else(
+      Complete_Day_Flag == 1,
+      as.integer(Total_Dairy_Servings >= 2.5),
+      NA_integer_
+    ),
+
+    At_Least_2.0_Flag = if_else(
+      Complete_Day_Flag == 1,
+      as.integer(Total_Dairy_Servings >= 2.0),
+      NA_integer_
+    )
+  )
+
+compliance_84 %>%
+  summarise(
+    planned_days = n(),
+    complete_days = sum(Complete_Day_Flag),
+    missing_days = sum(Complete_Day_Flag == 0)
+  )
+```
+## Participant-level compliance summary
+
+```{r summarize-participant-compliance}
+participant_summary <- compliance_84 %>%
+  group_by(Participant_ID) %>%
+  summarise(
+    planned_days = n(),
+    observed_days = sum(Complete_Day_Flag == 1, na.rm = TRUE),
+    missing_days = planned_days - observed_days,
+    total_servings_observed = sum(Total_Dairy_Servings, na.rm = TRUE),
+    mean_servings_per_observed_day =
+      mean(Total_Dairy_Servings[Complete_Day_Flag == 1], na.rm = TRUE),
+    days_meeting_2_5 = sum(Meets_2.5_Target_Flag == 1, na.rm = TRUE),
+    pct_observed_days_meeting_2_5 =
+      days_meeting_2_5 / observed_days,
+    days_at_least_2_0 = sum(At_Least_2.0_Flag == 1, na.rm = TRUE),
+    pct_observed_days_at_least_2_0 =
+      days_at_least_2_0 / observed_days,
+    .groups = "drop"
+  )
+
+participant_summary
+```
+
+
+
+
+
+## Baseline Participant Characteristics
+
+Baseline characteristics were summarized using Visit 1 measurements. Continuous variables are presented with the number of available observations, mean, standard deviation, median, minimum, and maximum. Categorical variables are summarized using counts and percentages. No inferential statistical testing was performed for baseline characteristics.
+
+```{r}
+# ==========================================
+# BASELINE DESCRIPTIVE STATISTICS
+# ==========================================
+
+# Create a baseline-only data frame
+baseline_data <- N12_data %>%
+  mutate(
+    BFPercent.V1 = BF.Pct.V1 * 100
+  )
+```
+
+
+```{r}
+baseline_continuous_vars <- c(
+  "Age.V1",
+  "Height.V1",
+  "Weight.V1",
+  "BMI.V1",
+  "BMI.Z.V1",
+  "BFPercent.V1",
+  "SBP.V1",
+  "DBP.V1",
+  "PDFF.V1",
+  "ALT.V1",
+  "AST.V1",
+  "GGT.V1",
+  "Glucose.V1",
+  "Insulin.V1",
+  "HBA1C.V1",
+  "CHOL.V1",
+  "LDL.V1",
+  "HDL.V1",
+  "TG.V1",
+  "V1_C15"
+)
+
+baseline_continuous_labels <- c(
+  "Age",
+  "Height",
+  "Weight",
+  "BMI",
+  "BMI z-score",
+  "Body fat (%)",
+  "Systolic blood pressure",
+  "Diastolic blood pressure",
+  "MRI-PDFF (%)",
+  "ALT",
+  "AST",
+  "GGT",
+  "Fasting glucose",
+  "Fasting insulin",
+  "HbA1c",
+  "Total cholesterol",
+  "LDL cholesterol",
+  "HDL cholesterol",
+  "Triglycerides",
+  "Plasma C15:0"
+)
+```
+
+```{r}
+# ==========================================
+# BASELINE VARIABLE / LABEL QC
+# ==========================================
+
+setdiff(
+  baseline_continuous_vars,
+  names(baseline_data)
+)
+
+length(baseline_continuous_vars)
+length(baseline_continuous_labels)
+```
+
+
+```{r}
+# ==========================================
+# CHECK C15 COLUMN NAMES IN CLINICAL DATA
+# ==========================================
+
+names(N12_data)[
+  grepl("C15", names(N12_data), ignore.case = TRUE)
+]
+```
+
+
+```{r}
+# ==========================================
+# BASELINE CONTINUOUS DESCRIPTIVES
+# ==========================================
+
+baseline_continuous <- do.call(
+  rbind,
+  lapply(seq_along(baseline_continuous_vars), function(i) {
+
+    variable <- baseline_continuous_vars[i]
+    label <- baseline_continuous_labels[i]
+
+    x_all <- baseline_data[[variable]]
+    x <- x_all[!is.na(x_all)]
+
+    data.frame(
+      Characteristic = label,
+      N = length(x),
+      Missing = sum(is.na(x_all)),
+      Mean = mean(x),
+      SD = sd(x),
+      Median = median(x),
+      Min = min(x),
+      Max = max(x)
+    )
+  })
+)
+
+rownames(baseline_continuous) <- NULL
+
+baseline_continuous
+```
+```{r}
+baseline_continuous <- baseline_continuous %>%
+  mutate(
+    `Mean (SD)` = sprintf("%.2f (%.2f)", Mean, SD),
+    `Median (range)` = sprintf(
+      "%.2f (%.2f–%.2f)",
+      Median, Min, Max
+    )
+  )
+
+baseline_continuous %>%
+  select(
+    Characteristic,
+    N,
+    Missing,
+    `Mean (SD)`,
+    `Median (range)`
+  )
+```
+
+
+```{r}
+baseline_categorical_vars <- c(
+  "Sex",
+  "Race",
+  "Ethnicity"
+)
+
+baseline_categorical <- do.call(
+  rbind,
+  lapply(baseline_categorical_vars, function(variable) {
+
+    x <- baseline_data[[variable]]
+
+    counts <- table(x, useNA = "ifany")
+
+    data.frame(
+      Characteristic = variable,
+      Category = names(counts),
+      N = as.numeric(counts),
+      Percent = round(
+        100 * as.numeric(counts) / nrow(baseline_data),
+        1
+      )
+    )
+  })
+)
+
+rownames(baseline_categorical) <- NULL
+
+baseline_categorical
+```
+
+```{r}
+unique(baseline_data$Sex)
+unique(baseline_data$Race)
+unique(baseline_data$Ethnicity)
+```
+
+```{r}
+nrow(baseline_data)
+
+sum(is.na(baseline_data$V1_C15))
+
+length(baseline_data$V1_C15)
+
+baseline_data %>%
+  select(Study.ID, V1_C15)
+```
+
+
+```{r}
+# ==========================================
+# VISIT-WISE DESCRIPTIVE STATISTICS
+# V1 = baseline, V2 = week 12, V3 = week 24
+# ==========================================
+
+# Ensure body-fat percentage is expressed as percentage points
+N12_data <- N12_data %>%
+  mutate(
+    BFPercent_V1 = BF.Pct.V1 * 100,
+    BFPercent_V2 = BF.Pct.V2 * 100,
+    BFPercent_V3 = BF.Pct.V3 * 100
+  )
+
+# Map each outcome to its V1, V2, and V3 variables
+visit_map <- data.frame(
+  Characteristic = c(
+    "Height (cm)",
+    "Weight (kg)",
+    "BMI (kg/m²)",
+    "BMI z-score",
+    "Body fat (%)",
+    "Systolic blood pressure (mmHg)",
+    "Diastolic blood pressure (mmHg)",
+    "MRI-PDFF (%)",
+    "ALT (U/L)",
+    "AST (U/L)",
+    "GGT (U/L)",
+    "Fasting glucose",
+    "Fasting insulin",
+    "HbA1c (%)",
+    "Total cholesterol",
+    "LDL cholesterol",
+    "HDL cholesterol",
+    "Triglycerides",
+    "Plasma C15:0 (mcg/mL)"
+  ),
+
+  V1 = c(
+    "Height.V1",
+    "Weight.V1",
+    "BMI.V1",
+    "BMI.Z.V1",
+    "BFPercent_V1",
+    "SBP.V1",
+    "DBP.V1",
+    "PDFF.V1",
+    "ALT.V1",
+    "AST.V1",
+    "GGT.V1",
+    "Glucose.V1",
+    "Insulin.V1",
+    "HBA1C.V1",
+    "CHOL.V1",
+    "LDL.V1",
+    "HDL.V1",
+    "TG.V1",
+    "V1_C15"
+  ),
+
+  V2 = c(
+    "Height.V2",
+    "Weight.V2",
+    "BMI.V2",
+    "BMI.Z.V2",
+    "BFPercent_V2",
+    "SBP.V2",
+    "DBP.V2",
+    "PDFF.V2",
+    "ALT.V2",
+    "AST.V2",
+    "GGT.V2",
+    "Glucose.V2",
+    "Insulin.V2",
+    "HBA1C.V2",
+    "CHOL.V2",
+    "LDL.V2",
+    "HDL.V2",
+    "TG.V2",
+    "V2_C15"
+  ),
+
+  V3 = c(
+    "Height.V3",
+    "Weight.V3",
+    "BMI.V3",
+    "BMI.Z.V3",
+    "BFPercent_V3",
+    "SBP.V3",
+    "DBP.V3",
+    "PDFF.V3",
+    "ALT.V3",
+    "AST.V3",
+    "GGT.V3",
+    "Glucose.V3",
+    "Insulin.V3",
+    "HBA1C.V3",
+    "CHOL.V3",
+    "LDL.V3",
+    "HDL.V3",
+    "TG.V3",
+    "V3_C15"
+  )
+)
+
+# ==========================================
+# Generate descriptive statistics
+# ==========================================
+
+visit_descriptive_list <- list()
+
+for (i in 1:nrow(visit_map)) {
+
+  characteristic <- visit_map$Characteristic[i]
+
+  for (visit in c("V1", "V2", "V3")) {
+
+    variable <- visit_map[[visit]][i]
+
+    x_all <- N12_data[[variable]]
+    x <- x_all[!is.na(x_all)]
+
+    visit_descriptive_list[[paste(i, visit, sep = "_")]] <-
+      data.frame(
+        Characteristic = characteristic,
+        Visit = visit,
+        N = length(x),
+        Missing = sum(is.na(x_all)),
+        Mean = mean(x),
+        SD = sd(x),
+        Median = median(x),
+        Q1 = quantile(x, 0.25),
+        Q3 = quantile(x, 0.75),
+        Min = min(x),
+        Max = max(x)
+      )
+  }
+}
+
+visit_descriptives <- do.call(
+  rbind,
+  visit_descriptive_list
+)
+
+rownames(visit_descriptives) <- NULL
+
+visit_descriptives
+```
+```{r}
+# ==========================================
+# FORMAT VISIT-WISE DESCRIPTIVES
+# ==========================================
+
+visit_descriptives_formatted <- visit_descriptives %>%
+  mutate(
+    `Mean (SD)` = sprintf(
+      "%.2f (%.2f)",
+      Mean,
+      SD
+    ),
+
+    `Median (IQR)` = sprintf(
+      "%.2f (%.2f–%.2f)",
+      Median,
+      Q1,
+      Q3
+    )
+  ) %>%
+  select(
+    Characteristic,
+    Visit,
+    N,
+    Missing,
+    `Mean (SD)`,
+    `Median (IQR)`
+  )
+
+visit_descriptives_formatted
+```
+```{r}
+# ==========================================
+# WIDE TABLE: V1 / V2 / V3
+# ==========================================
+
+visit_table_mean_sd <- visit_descriptives_formatted %>%
+  select(
+    Characteristic,
+    Visit,
+    `Mean (SD)`
+  ) %>%
+  tidyr::pivot_wider(
+    names_from = Visit,
+    values_from = `Mean (SD)`
+  ) %>%
+  rename(
+    `Baseline (V1)` = V1,
+    `Week 12 (V2)` = V2,
+    `Week 24 (V3)` = V3
+  )
+
+visit_table_mean_sd
+```
+```{r}
+visit_table_median_iqr <- visit_descriptives_formatted %>%
+  select(
+    Characteristic,
+    Visit,
+    `Median (IQR)`
+  ) %>%
+  tidyr::pivot_wider(
+    names_from = Visit,
+    values_from = `Median (IQR)`
+  ) %>%
+  rename(
+    `Baseline (V1)` = V1,
+    `Week 12 (V2)` = V2,
+    `Week 24 (V3)` = V3
+  )
+
+visit_table_median_iqr
+```
+
+```{r}
+# ==========================================
+# FINAL VISIT-WISE DESCRIPTIVE TABLE
+# ==========================================
+
+median_iqr_vars <- c(
+  "ALT (U/L)",
+  "AST (U/L)",
+  "GGT (U/L)",
+  "Fasting insulin",
+  "Triglycerides"
+)
+
+visit_table_final <- visit_descriptives_formatted %>%
+  mutate(
+    Display = ifelse(
+      Characteristic %in% median_iqr_vars,
+      `Median (IQR)`,
+      `Mean (SD)`
+    )
+  ) %>%
+  select(
+    Characteristic,
+    Visit,
+    Display
+  ) %>%
+  tidyr::pivot_wider(
+    names_from = Visit,
+    values_from = Display
+  ) %>%
+  rename(
+    `Baseline (V1)\n(n=20)` = V1,
+    `Week 12 (V2)\n(n=20)` = V2,
+    `Week 24 (V3)\n(n=20)` = V3
+  )
+
+visit_table_final
+```
+
+### Visit-Wise Descriptive Statistics
+
+Study measures were summarized at baseline (V1), week 12 (V2), and week 24 (V3). Approximately symmetric variables are presented as mean (SD), while variables demonstrating substantial skew are presented as median (IQR). These visit-wise summaries are descriptive only; inferential comparisons were performed using the prespecified paired phase-change analyses described below.
+
+```{r}
+N12_data[, c("Study.ID", "PDFF.V1", "PDFF.V2", "PDFF.V3")]
+```
+
+# Original Protocol Analyses
+
+```{r}
+# Create phase-specific changes
+N12_data <- N12_data %>%
+  mutate(
+    change_obs = PDFF.V2 - PDFF.V1,
+    change_int = PDFF.V3 - PDFF.V2,
+    change_difference = change_int - change_obs
+  )
+
+# Check the derived values
+N12_data[, c(
+  "Study.ID",
+  "PDFF.V1",
+  "PDFF.V2",
+  "PDFF.V3",
+  "change_obs",
+  "change_int",
+  "change_difference"
+)]
+```
+```{r}
+# 1. Observation period: Week 12 vs Week 0
+t_obs <- t.test(
+  N12_data$PDFF.V2,
+  N12_data$PDFF.V1,
+  paired = TRUE,
+  alternative = "two.sided"
+)
+
+t_obs
+```
+```{r}
+# 2. Intervention period: Week 24 vs Week 12
+t_int <- t.test(
+  N12_data$PDFF.V3,
+  N12_data$PDFF.V2,
+  paired = TRUE,
+  alternative = "two.sided"
+)
+
+t_int
+```
+
+```{r}
+# 3. Difference between intervention and observation changes
+t_phase <- t.test(
+  N12_data$change_int,
+  N12_data$change_obs,
+  paired = TRUE,
+  alternative = "two.sided"
+)
+
+t_phase
+```
+
+
+```{r}
+# Observation-period changes
+hist(
+  N12_data$change_obs,
+  main = "Observation Period Change in MRI-PDFF",
+  xlab = "Week 12 - Week 0"
+)
+
+qqnorm(N12_data$change_obs)
+qqline(N12_data$change_obs)
+```
+```{r}
+# Intervention-period changes
+hist(
+  N12_data$change_int,
+  main = "Intervention Period Change in MRI-PDFF",
+  xlab = "Week 24 - Week 12"
+)
+
+qqnorm(N12_data$change_int)
+qqline(N12_data$change_int)
+```
+```{r}
+# Difference between the two phase changes
+hist(
+  N12_data$change_difference,
+  main = "Difference Between Phase Changes",
+  xlab = "Intervention Change - Observation Change"
+)
+
+qqnorm(N12_data$change_difference)
+qqline(N12_data$change_difference)
+```
+```{r}
+ks.test(
+  N12_data$change_obs,
+  "pnorm",
+  mean = mean(N12_data$change_obs),
+  sd = sd(N12_data$change_obs)
+)
+
+ks.test(
+  N12_data$change_int,
+  "pnorm",
+  mean = mean(N12_data$change_int),
+  sd = sd(N12_data$change_int)
+)
+
+ks.test(
+  N12_data$change_difference,
+  "pnorm",
+  mean = mean(N12_data$change_difference),
+  sd = sd(N12_data$change_difference)
+)
+```
+```{r}
+primary_pvalues <- c(
+  observation = t_obs$p.value,
+  intervention = t_int$p.value,
+  phase_difference = t_phase$p.value
+)
+
+primary_pvalues
+
+p.adjust(primary_pvalues, method = "holm")
+```
+```{r}
+primary_results <- data.frame(
+  Comparison = c(
+    "Observation: Week 12 - Week 0",
+    "Intervention: Week 24 - Week 12",
+    "Intervention change - Observation change"
+  ),
+  
+  Mean_Change = c(
+    mean(N12_data$change_obs),
+    mean(N12_data$change_int),
+    mean(N12_data$change_difference)
+  ),
+  
+  SD = c(
+    sd(N12_data$change_obs),
+    sd(N12_data$change_int),
+    sd(N12_data$change_difference)
+  ),
+  
+  CI_Lower = c(
+    t_obs$conf.int[1],
+    t_int$conf.int[1],
+    t_phase$conf.int[1]
+  ),
+  
+  CI_Upper = c(
+    t_obs$conf.int[2],
+    t_int$conf.int[2],
+    t_phase$conf.int[2]
+  ),
+  
+  P_Raw = primary_pvalues,
+  
+  P_Holm = p.adjust(
+    primary_pvalues,
+    method = "holm"
+  )
+)
+
+primary_results
+```
+
+
+```{r}
+# ==========================================
+# MANUSCRIPT-READY PRIMARY OUTCOME TABLE
+# Absolute change in MRI-PDFF
+# ==========================================
+
+primary_results_manuscript <- primary_results %>%
+  mutate(
+    Comparison = factor(
+      Comparison,
+      levels = c(
+        "Observation: Week 12 - Week 0",
+        "Intervention: Week 24 - Week 12",
+        "Intervention change - Observation change"
+      ),
+      labels = c(
+        "Observation period (Week 12 − Baseline)",
+        "Intervention period (Week 24 − Week 12)",
+        "Intervention change − Observation change"
+      )
+    ),
+
+    `Mean change (95% CI), percentage points` =
+      sprintf(
+        "%.2f (%.2f to %.2f)",
+        Mean_Change,
+        CI_Lower,
+        CI_Upper
+      ),
+
+    `P value` = case_when(
+      P_Raw < 0.001 ~ format(P_Raw, scientific = TRUE, digits = 3),
+      TRUE ~ sprintf("%.3f", P_Raw)
+    ),
+
+    `Holm-adjusted P value` = case_when(
+      P_Holm < 0.001 ~ format(P_Holm, scientific = TRUE, digits = 3),
+      TRUE ~ sprintf("%.3f", P_Holm)
+    )
+  ) %>%
+  select(
+    Comparison,
+    `Mean change (95% CI), percentage points`,
+    `P value`,
+    `Holm-adjusted P value`
+  )
+
+primary_results_manuscript
+```
+
+```{r}
+knitr::kable(
+  primary_results_manuscript,
+  align = c("l", "c", "c", "c"),
+  caption = "Primary Outcome: Absolute Change in MRI-PDFF"
+)
+```
+
+
+```{r}
+# ==========================================
+# PRIMARY OUTCOME: RELATIVE MRI-PDFF CHANGE
+# ==========================================
+
+N12_data <- N12_data %>%
+  mutate(
+    relative_change_obs =
+      (PDFF.V2 - PDFF.V1) / PDFF.V1,
+
+    relative_change_int =
+      (PDFF.V3 - PDFF.V2) / PDFF.V2,
+
+    relative_change_difference =
+      relative_change_int - relative_change_obs
+  )
+```
+
+```{r}
+all.equal(
+  N12_data$relative_change_obs,
+  N12_data$relative.diff.obs
+)
+
+all.equal(
+  N12_data$relative_change_int,
+  N12_data$relative.diff.int
+)
+```
+
+```{r}
+# 1. Observation period: Week 12 vs Baseline, relative change
+t_rel_obs <- t.test(
+  N12_data$relative_change_obs,
+  mu = 0,
+  alternative = "two.sided"
+)
+
+t_rel_obs
+
+
+# 2. Intervention period: Week 24 vs Week 12, relative change
+t_rel_int <- t.test(
+  N12_data$relative_change_int,
+  mu = 0,
+  alternative = "two.sided"
+)
+
+t_rel_int
+
+
+# 3. Difference between intervention and observation relative changes
+t_rel_phase <- t.test(
+  N12_data$relative_change_int,
+  N12_data$relative_change_obs,
+  paired = TRUE,
+  alternative = "two.sided"
+)
+
+t_rel_phase
+```
+
+```{r}
+# ==========================================
+# MANUSCRIPT-READY RELATIVE MRI-PDFF TABLE
+# ==========================================
+
+relative_primary_results <- data.frame(
+  Comparison = c(
+    "Observation period (Week 12 - Baseline)",
+    "Intervention period (Week 24 - Week 12)",
+    "Intervention change - Observation change"
+  ),
+
+  Mean_Change = c(
+    unname(t_rel_obs$estimate),
+    unname(t_rel_int$estimate),
+    unname(t_rel_phase$estimate)
+  ),
+
+  CI_Lower = c(
+    t_rel_obs$conf.int[1],
+    t_rel_int$conf.int[1],
+    t_rel_phase$conf.int[1]
+  ),
+
+  CI_Upper = c(
+    t_rel_obs$conf.int[2],
+    t_rel_int$conf.int[2],
+    t_rel_phase$conf.int[2]
+  ),
+
+  P_Raw = c(
+    t_rel_obs$p.value,
+    t_rel_int$p.value,
+    t_rel_phase$p.value
+  )
+)
+
+relative_primary_results$P_Holm <- p.adjust(
+  relative_primary_results$P_Raw,
+  method = "holm"
+)
+
+relative_primary_results_manuscript <- relative_primary_results %>%
+  mutate(
+    `Mean relative change (95% CI)` =
+      sprintf(
+        "%.1f%% (%.1f%% to %.1f%%)",
+        Mean_Change * 100,
+        CI_Lower * 100,
+        CI_Upper * 100
+      ),
+
+    `P value` = ifelse(
+      P_Raw < 0.001,
+      format(P_Raw, scientific = TRUE, digits = 3),
+      sprintf("%.3f", P_Raw)
+    ),
+
+    `Holm-adjusted P value` = ifelse(
+      P_Holm < 0.001,
+      format(P_Holm, scientific = TRUE, digits = 3),
+      sprintf("%.3f", P_Holm)
+    )
+  ) %>%
+  select(
+    Comparison,
+    `Mean relative change (95% CI)`,
+    `P value`,
+    `Holm-adjusted P value`
+  )
+
+relative_primary_results_manuscript
+```
+
+
+```{r}
+# Find candidate covariate columns in the dataset
+names(N12_data)[
+  grepl(
+    "height|weight|bmi|body|fat|ndsr|bev|beverage|ssb",
+    names(N12_data),
+    ignore.case = TRUE
+  )
+]
+```
+
+
+```{r}
+# BMI z-score changes
+N12_data$Delta_Obs_BMIZ <- N12_data$BMI.Z.V2 - N12_data$BMI.Z.V1
+N12_data$Delta_Int_BMIZ <- N12_data$BMI.Z.V3 - N12_data$BMI.Z.V2
+
+# Body fat changes
+N12_data$Delta_Obs_BodyFat <- N12_data$Body.Fat.V2 - N12_data$Body.Fat.V1
+N12_data$Delta_Int_BodyFat <- N12_data$Body.Fat.V3 - N12_data$Body.Fat.V2
+```
+
+
+BEVQ-15 covariate analysis: The original protocol prespecified beverage intake assessed by the BEVQ-15 as a potential covariate but did not specify an individual BEVQ-15-derived measure. For this analysis, Sugar_Sweetened_Beverage_Total was selected as the BEVQ-15-derived covariate before examining its association with MRI-PDFF. Change in SSB intake was calculated for the observation period (Week 12 − Screening), intervention period (Week 24 − Week 12), and the difference between these phase changes. Because SSB change variables showed non-normal distributions, associations with corresponding MRI-PDFF changes were evaluated using Spearman rank correlations, consistent with the protocol-specified nonparametric approach. P-values were adjusted using the Holm method across the three SSB association tests.
+
+No association was observed between change in SSB intake and change in MRI-PDFF during the observation period, intervention period, or between-phase difference.
+
+
+
+Observation SSB change  = Week 12 - Screening
+Intervention SSB change = Week 24 - Week 12
+
+
+```{r}
+# CHECK RAW BEVQ SCORING VARIABLES
+# ==========================================
+
+bev_data %>%
+  select(
+    Subject.ID,
+    Visit,
+    `Sweetened Juice Beverage...6`,
+    `Sweetened Juice Beverage...23`,
+    `Soft Drinks...10`,
+    `Soft Drinks...27`,
+    `Sweetened Tea...12`,
+    `Sweetened Tea...29`,
+    `Energy & Sports Drinks (Red Bull, Rockstar, Gatorade, Powerade)...18`,
+    `Energy & Sports Drinks (Red Bull, Rockstar, Gatorade, Powerade)...35`
+  ) %>%
+  slice(1:10)
+```
+```{r}
+# ==========================================
+# CHECK BEVQ RESPONSE CATEGORIES
+# ==========================================
+
+unique(c(
+  bev_data$`Sweetened Juice Beverage...6`,
+  bev_data$`Soft Drinks...10`,
+  bev_data$`Sweetened Tea...12`,
+  bev_data$`Energy & Sports Drinks (Red Bull, Rockstar, Gatorade, Powerade)...18`
+))
+
+unique(c(
+  bev_data$`Sweetened Juice Beverage...23`,
+  bev_data$`Soft Drinks...27`,
+  bev_data$`Sweetened Tea...29`,
+  bev_data$`Energy & Sports Drinks (Red Bull, Rockstar, Gatorade, Powerade)...35`
+))
+```
+
+
+```{r}
+# Create SSB values at each visit from the source BEVQ data
+ssb_wide <- bev_data %>%
+  select(
+    Subject.ID,
+    Visit,
+    Sugar_Sweetened_Beverage_Total
+  ) %>%
+  pivot_wider(
+    names_from = Visit,
+    values_from = Sugar_Sweetened_Beverage_Total
+  ) %>%
+  rename(
+    SSB_V1 = Screening,
+    SSB_V2 = `Week 12`,
+    SSB_V3 = `Week 24`
+  ) %>%
+  mutate(
+    SSB_change_obs = SSB_V2 - SSB_V1,
+    SSB_change_int = SSB_V3 - SSB_V2,
+    SSB_change_difference = SSB_change_int - SSB_change_obs
+  )
+
+ssb_wide
+```
+
+```{r}
+# ==========================================
+# CHECK BEVQ COLUMN NAMES
+# ==========================================
+
+names(bev_data)
+
+names(bev_data)[
+  grepl(
+    "subject|study|id|visit|sugar|sweet",
+    names(bev_data),
+    ignore.case = TRUE
+  )
+]
+```
+
+
+```{r}
+ssb_wide <- ssb_wide %>%
+  mutate(
+    Study.ID = paste0("N", Subject.ID)
+  )
+
+N12_data <- N12_data %>%
+  left_join(
+    ssb_wide %>%
+      select(-Subject.ID),
+    by = "Study.ID"
+  )
+```
+
+```{r}
+colSums(is.na(N12_data[, c(
+  "SSB_V1",
+  "SSB_V2",
+  "SSB_V3",
+  "SSB_change_obs",
+  "SSB_change_int",
+  "SSB_change_difference"
+)]))
+```
+
+```{r}
+hist(N12_data$SSB_change_obs,
+     main = "Observation Period Change in SSB",
+     xlab = "Week 12 - Screening")
+
+qqnorm(N12_data$SSB_change_obs)
+qqline(N12_data$SSB_change_obs)
+```
+```{r}
+hist(N12_data$SSB_change_int,
+     main = "Intervention Period Change in SSB",
+     xlab = "Week 24 - Week 12")
+
+qqnorm(N12_data$SSB_change_int)
+qqline(N12_data$SSB_change_int)
+```
+
+```{r}
+hist(N12_data$SSB_change_difference,
+     main = "Difference Between SSB Phase Changes",
+     xlab = "Intervention Change - Observation Change")
+
+qqnorm(N12_data$SSB_change_difference)
+qqline(N12_data$SSB_change_difference)
+```
+```{r}
+ks.test(
+  N12_data$SSB_change_obs,
+  "pnorm",
+  mean = mean(N12_data$SSB_change_obs),
+  sd = sd(N12_data$SSB_change_obs)
+)
+
+ks.test(
+  N12_data$SSB_change_int,
+  "pnorm",
+  mean = mean(N12_data$SSB_change_int),
+  sd = sd(N12_data$SSB_change_int)
+)
+
+ks.test(
+  N12_data$SSB_change_difference,
+  "pnorm",
+  mean = mean(N12_data$SSB_change_difference),
+  sd = sd(N12_data$SSB_change_difference)
+)
+```
+```{r}
+ks_obs <- ks.test(
+  N12_data$SSB_change_obs,
+  "pnorm",
+  mean = mean(N12_data$SSB_change_obs),
+  sd = sd(N12_data$SSB_change_obs)
+)
+
+ks_int <- ks.test(
+  N12_data$SSB_change_int,
+  "pnorm",
+  mean = mean(N12_data$SSB_change_int),
+  sd = sd(N12_data$SSB_change_int)
+)
+
+ks_diff <- ks.test(
+  N12_data$SSB_change_difference,
+  "pnorm",
+  mean = mean(N12_data$SSB_change_difference),
+  sd = sd(N12_data$SSB_change_difference)
+)
+
+data.frame(
+  Variable = c("SSB observation change",
+               "SSB intervention change",
+               "SSB difference in changes"),
+  D = c(ks_obs$statistic,
+        ks_int$statistic,
+        ks_diff$statistic),
+  p_value = c(ks_obs$p.value,
+              ks_int$p.value,
+              ks_diff$p.value)
+)
+```
+```{r}
+# ==========================================
+# SSB CHANGE ANALYSIS
+# ==========================================
+
+# Descriptive values at each visit
+ssb_visit_summary <- data.frame(
+  Visit = c("V1", "V2", "V3"),
+  Median = c(
+    median(N12_data$SSB_V1, na.rm = TRUE),
+    median(N12_data$SSB_V2, na.rm = TRUE),
+    median(N12_data$SSB_V3, na.rm = TRUE)
+  ),
+  IQR = c(
+    IQR(N12_data$SSB_V1, na.rm = TRUE),
+    IQR(N12_data$SSB_V2, na.rm = TRUE),
+    IQR(N12_data$SSB_V3, na.rm = TRUE)
+  )
+)
+
+ssb_visit_summary
+```
+
+```{r}
+# Observation period: V2 vs V1
+ssb_test_obs <- wilcox.test(
+  N12_data$SSB_V2,
+  N12_data$SSB_V1,
+  paired = TRUE,
+  exact = FALSE
+)
+
+# Intervention period: V3 vs V2
+ssb_test_int <- wilcox.test(
+  N12_data$SSB_V3,
+  N12_data$SSB_V2,
+  paired = TRUE,
+  exact = FALSE
+)
+
+# Difference between intervention and observation changes
+ssb_test_diff <- wilcox.test(
+  N12_data$SSB_change_int,
+  N12_data$SSB_change_obs,
+  paired = TRUE,
+  exact = FALSE
+)
+
+ssb_change_results <- data.frame(
+  Comparison = c(
+    "Observation period",
+    "Intervention period",
+    "Difference between phase changes"
+  ),
+  Median_change = c(
+    median(N12_data$SSB_change_obs, na.rm = TRUE),
+    median(N12_data$SSB_change_int, na.rm = TRUE),
+    median(N12_data$SSB_change_difference, na.rm = TRUE)
+  ),
+  P_raw = c(
+    ssb_test_obs$p.value,
+    ssb_test_int$p.value,
+    ssb_test_diff$p.value
+  )
+)
+
+ssb_change_results$P_Holm <- p.adjust(
+  ssb_change_results$P_raw,
+  method = "holm"
+)
+
+ssb_change_results
+```
+
+```{r}
+# Observation period:
+# change in SSB vs change in MRI-PDFF
+ssb_cor_obs <- cor.test(
+  N12_data$SSB_change_obs,
+  N12_data$change_obs,
+  method = "spearman",
+  exact = FALSE
+)
+
+# Intervention period:
+# change in SSB vs change in MRI-PDFF
+ssb_cor_int <- cor.test(
+  N12_data$SSB_change_int,
+  N12_data$change_int,
+  method = "spearman",
+  exact = FALSE
+)
+
+# Difference between phase changes:
+# difference in SSB changes vs difference in MRI-PDFF changes
+ssb_cor_diff <- cor.test(
+  N12_data$SSB_change_difference,
+  N12_data$change_difference,
+  method = "spearman",
+  exact = FALSE
+)
+```
+
+```{r}
+ssb_results <- data.frame(
+  Comparison = c(
+    "Observation period",
+    "Intervention period",
+    "Difference between phase changes"
+  ),
+  Spearman_rho = c(
+    unname(ssb_cor_obs$estimate),
+    unname(ssb_cor_int$estimate),
+    unname(ssb_cor_diff$estimate)
+  ),
+  P_raw = c(
+    ssb_cor_obs$p.value,
+    ssb_cor_int$p.value,
+    ssb_cor_diff$p.value
+  )
+)
+
+ssb_results$P_Holm <- p.adjust(
+  ssb_results$P_raw,
+  method = "holm"
+)
+
+ssb_results
+```
+
+### Sugar Sweetened Beverage (SSB) Interpretation
+
+SSB intake showed a zero-inflated, non-normal distribution; therefore, nonparametric methods were used. Phase-specific changes in SSB intake were evaluated using paired Wilcoxon signed-rank tests comparing V2 with V1 for the observation period, V3 with V2 for the intervention period, and intervention-period change with observation-period change. The three phase-change tests were adjusted for multiple comparisons using the Holm method.
+
+Median SSB intake was 9 at V1, 10 at V2, and 11 at V3. Within-participant SSB intake did not change significantly during the observation period (median change = 0; Holm-adjusted p = 0.571) or intervention period (median change = -2; Holm-adjusted p = 0.530). The intervention-period change also did not differ significantly from the observation-period change (median difference in changes = -1; Holm-adjusted p = 0.571).
+
+Associations between changes in SSB intake and corresponding changes in MRI-PDFF were evaluated using Spearman rank correlations. SSB change was not significantly associated with MRI-PDFF change during the observation period (rho = 0.239; Holm-adjusted p = 0.933), intervention period (rho = 0.077; Holm-adjusted p = 1.000), or when comparing the difference between phase-specific SSB changes with the difference between phase-specific MRI-PDFF changes (rho = -0.038; Holm-adjusted p = 1.000).
+
+Thus, SSB intake did not change significantly during either study phase, the change during intervention did not differ from that during observation, and SSB changes showed no evidence of association with corresponding MRI-PDFF changes.
+
+```{r}
+# ==========================================
+# BEVQ MILK / JUICE DATA
+# NA in these derived beverage categories = no intake
+# ==========================================
+
+bev_adherence_wide <- bev_data %>%
+  mutate(
+    across(
+      c(
+        Whole_Milk_total,
+        Reduced_Fat_Milk_total,
+        Low_Fat.Fat_Free_Milk_total,
+        Fruit_Juice_total
+      ),
+      ~ replace_na(.x, 0)
+    ),
+    Visit2 = recode(
+      Visit,
+      "Screening" = "V1",
+      "Week 12" = "V2",
+      "Week 24" = "V3"
+    ),
+    Study.ID = paste0("N", Subject.ID)
+  ) %>%
+  transmute(
+    Study.ID,
+    Visit2,
+    WholeMilk = Whole_Milk_total,
+    ReducedFatMilk = Reduced_Fat_Milk_total,
+    LowFatFatFreeMilk = Low_Fat.Fat_Free_Milk_total,
+    FruitJuice = Fruit_Juice_total
+  ) %>%
+  pivot_wider(
+    names_from = Visit2,
+    values_from = c(
+      WholeMilk,
+      ReducedFatMilk,
+      LowFatFatFreeMilk,
+      FruitJuice
+    ),
+    names_glue = "{.value}_{Visit2}"
+  ) %>%
+  mutate(
+    WholeMilk_change_obs = WholeMilk_V2 - WholeMilk_V1,
+    WholeMilk_change_int = WholeMilk_V3 - WholeMilk_V2,
+    WholeMilk_change_difference =
+      WholeMilk_change_int - WholeMilk_change_obs,
+
+    ReducedFatMilk_change_obs =
+      ReducedFatMilk_V2 - ReducedFatMilk_V1,
+    ReducedFatMilk_change_int =
+      ReducedFatMilk_V3 - ReducedFatMilk_V2,
+    ReducedFatMilk_change_difference =
+      ReducedFatMilk_change_int - ReducedFatMilk_change_obs,
+
+    LowFatFatFreeMilk_change_obs =
+      LowFatFatFreeMilk_V2 - LowFatFatFreeMilk_V1,
+    LowFatFatFreeMilk_change_int =
+      LowFatFatFreeMilk_V3 - LowFatFatFreeMilk_V2,
+    LowFatFatFreeMilk_change_difference =
+      LowFatFatFreeMilk_change_int - LowFatFatFreeMilk_change_obs,
+
+    FruitJuice_change_obs =
+      FruitJuice_V2 - FruitJuice_V1,
+    FruitJuice_change_int =
+      FruitJuice_V3 - FruitJuice_V2,
+    FruitJuice_change_difference =
+      FruitJuice_change_int - FruitJuice_change_obs
+  )
+```
+
+```{r}
+bev_cols <- setdiff(names(bev_adherence_wide), "Study.ID")
+
+N12_data <- N12_data %>%
+  select(-any_of(bev_cols)) %>%
+  left_join(bev_adherence_wide, by = "Study.ID")
+```
+
+```{r}
+colSums(is.na(N12_data[, bev_cols]))
+```
+
+```{r}
+N12_data %>%
+  summarise(
+    WholeMilk_V1_median = median(WholeMilk_V1),
+    WholeMilk_V2_median = median(WholeMilk_V2),
+    WholeMilk_V3_median = median(WholeMilk_V3),
+
+    ReducedFat_V1_median = median(ReducedFatMilk_V1),
+    ReducedFat_V2_median = median(ReducedFatMilk_V2),
+    ReducedFat_V3_median = median(ReducedFatMilk_V3),
+
+    Nonfat_V1_median = median(LowFatFatFreeMilk_V1),
+    Nonfat_V2_median = median(LowFatFatFreeMilk_V2),
+    Nonfat_V3_median = median(LowFatFatFreeMilk_V3),
+
+    FruitJuice_V1_median = median(FruitJuice_V1),
+    FruitJuice_V2_median = median(FruitJuice_V2),
+    FruitJuice_V3_median = median(FruitJuice_V3)
+  )
+```
+
+```{r}
+# ==========================================
+# WEEK-24 PARTICIPANTS AT >=2.5 SERVINGS/DAY
+# Whole milk only
+# ==========================================
+
+whole_milk_week24 <- bev_data %>%
+  filter(Visit == "Week 24") %>%
+  mutate(
+    Whole_Milk_total = replace_na(Whole_Milk_total, 0),
+
+    WholeMilk_servings_day =
+      Whole_Milk_total / 7 / 8,
+
+    WholeMilk_ge_2_5 =
+      WholeMilk_servings_day >= 2.5
+  ) %>%
+  select(
+    Subject.ID,
+    Whole_Milk_total,
+    WholeMilk_servings_day,
+    WholeMilk_ge_2_5
+  )
+
+whole_milk_week24
+
+whole_milk_week24 %>%
+  summarise(
+    n_total = n(),
+    n_ge_2_5 = sum(WholeMilk_ge_2_5),
+    percent_ge_2_5 =
+      100 * mean(WholeMilk_ge_2_5)
+  )
+```
+```{r}
+whole_milk_week24 %>%
+  mutate(
+    milk_category = case_when(
+      WholeMilk_servings_day >= 2.5 ~ "≥2.5 servings/day",
+      WholeMilk_servings_day >= 2.0 ~ "2.0 to <2.5 servings/day",
+      TRUE ~ "<2.0 servings/day"
+    )
+  ) %>%
+  count(milk_category) %>%
+  mutate(percent = 100 * n / sum(n))
+```
+
+```{r}
+whole_milk_week24 %>%
+  filter(WholeMilk_servings_day < 2.5) %>%
+  summarise(
+    n = n(),
+    median_servings_day = median(WholeMilk_servings_day),
+    min_servings_day = min(WholeMilk_servings_day),
+    max_servings_day = max(WholeMilk_servings_day),
+    n_at_2_servings = sum(WholeMilk_servings_day == 2)
+  )
+```
+
+
+```{r}
+grep(
+  "yogurt|DYF0100|DYF0200|DYF0300",
+  names(dairy_raw),
+  value = TRUE,
+  ignore.case = TRUE
+)
+```
+```{r}
+# Identify the 3 whole-milk yogurt columns
+wf_yogurt_cols <- grep(
+  "DYF0100|DYF0200|DYF0300",
+  names(dairy_raw),
+  value = TRUE
+)
+
+wf_yogurt_cols
+```
+
+
+
+
+```{r}
+dairy_yogurt <- dairy_raw %>%
+  mutate(
+    WholeFatYogurt = rowSums(
+      across(all_of(wf_yogurt_cols)),
+      na.rm = TRUE
+    )
+  )
+```
+
+```{r}
+grep(
+  "participant|visit|date",
+  names(dairy_raw),
+  value = TRUE,
+  ignore.case = TRUE
+)
+```
+
+```{r}
+dairy_yogurt %>%
+  select(
+    `Participant ID`,
+    all_of(wf_yogurt_cols),
+    WholeFatYogurt
+  ) %>%
+  head(20)
+```
+
+
+```{r}
+dairy_yogurt %>%
+  count(`Participant ID`)
+```
+
+```{r}
+grep(
+  "participant|visit|date",
+  names(NDSR_raw),
+  value = TRUE,
+  ignore.case = TRUE
+)
+```
+
+```{r}
+NDSR_raw %>%
+  select(
+    matches("Participant|Visit|Date", ignore.case = TRUE)
+  ) %>%
+  head(20)
+```
+
+```{r}
+# ==========================================
+# CORRECT NDSR STUDY-VISIT ASSIGNMENT
+# ==========================================
+
+# Visit Number = recall 1/2/3 WITHIN each study period.
+# A new study period begins whenever Visit Number resets to 1.
+
+NDSR_corrected <- NDSR_raw %>%
+  mutate(
+    `Date of Intake` = as.Date(`Date of Intake`)
+  ) %>%
+  arrange(`Participant ID`, `Date of Intake`) %>%
+  group_by(`Participant ID`) %>%
+  mutate(
+    period_number = cumsum(`Visit Number` == 1),
+
+    StudyVisit = case_when(
+      period_number == 1 ~ "V1",
+      period_number == 2 ~ "V2",
+      period_number == 3 ~ "V3",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  ungroup()
+```
+
+```{r}
+# ==========================================
+# NDSR RECALL COMPLETENESS AUDIT
+# ==========================================
+
+NDSR_recall_audit <- NDSR_corrected %>%
+  count(`Participant ID`, StudyVisit) %>%
+  pivot_wider(
+    names_from = StudyVisit,
+    values_from = n,
+    values_fill = 0
+  ) %>%
+  mutate(
+    Total = V1 + V2 + V3,
+    Complete = V1 == 3 & V2 == 3 & V3 == 3
+  )
+
+NDSR_recall_audit
+
+NDSR_recall_audit %>%
+  summarise(
+    expected_recalls = n() * 9,
+    actual_recalls = sum(Total),
+    missing_recalls = expected_recalls - actual_recalls,
+    participants_complete = sum(Complete),
+    participants_incomplete = sum(!Complete)
+  )
+```
+
+```{r}
+# ==========================================
+# PARTICIPANT-LEVEL NDSR MEANS BY STUDY VISIT
+# ==========================================
+
+NDSR_avg_corrected <- NDSR_corrected %>%
+  group_by(`Participant ID`, StudyVisit) %>%
+  summarise(
+    n_recalls = n(),
+
+    Energy = mean(`Energy (kilocalories)`, na.rm = TRUE),
+    Fat = mean(`Total Fat`, na.rm = TRUE),
+    Carb = mean(`Total Carbohydrate`, na.rm = TRUE),
+    Protein = mean(`Total Protein`, na.rm = TRUE),
+    Cholesterol = mean(`Cholesterol`, na.rm = TRUE),
+    SFA = mean(`Total Saturated Fatty Acids (SFA)`, na.rm = TRUE),
+    Fructose = mean(`Fructose`, na.rm = TRUE),
+
+    .groups = "drop"
+  )
+```
+
+```{r}
+NDSR_wide_corrected <- NDSR_avg_corrected %>%
+  select(
+    `Participant ID`,
+    StudyVisit,
+    Energy, Fat, Carb, Protein,
+    Cholesterol, SFA, Fructose
+  ) %>%
+  pivot_wider(
+    names_from = StudyVisit,
+    values_from = c(
+      Energy, Fat, Carb, Protein,
+      Cholesterol, SFA, Fructose
+    ),
+    names_glue = "{.value}_{StudyVisit}"
+  ) %>%
+  mutate(
+    Energy_change_obs = Energy_V2 - Energy_V1,
+    Energy_change_int = Energy_V3 - Energy_V2,
+    Energy_change_difference = Energy_change_int - Energy_change_obs,
+
+    Fat_change_obs = Fat_V2 - Fat_V1,
+    Fat_change_int = Fat_V3 - Fat_V2,
+    Fat_change_difference = Fat_change_int - Fat_change_obs,
+
+    Carb_change_obs = Carb_V2 - Carb_V1,
+    Carb_change_int = Carb_V3 - Carb_V2,
+    Carb_change_difference = Carb_change_int - Carb_change_obs,
+
+    Protein_change_obs = Protein_V2 - Protein_V1,
+    Protein_change_int = Protein_V3 - Protein_V2,
+    Protein_change_difference =
+      Protein_change_int - Protein_change_obs,
+
+    Cholesterol_change_obs = Cholesterol_V2 - Cholesterol_V1,
+    Cholesterol_change_int = Cholesterol_V3 - Cholesterol_V2,
+    Cholesterol_change_difference =
+      Cholesterol_change_int - Cholesterol_change_obs,
+
+    SFA_change_obs = SFA_V2 - SFA_V1,
+    SFA_change_int = SFA_V3 - SFA_V2,
+    SFA_change_difference = SFA_change_int - SFA_change_obs,
+
+    Fructose_change_obs = Fructose_V2 - Fructose_V1,
+    Fructose_change_int = Fructose_V3 - Fructose_V2,
+    Fructose_change_difference =
+      Fructose_change_int - Fructose_change_obs,
+
+    Study.ID = as.character(`Participant ID`)
+  )
+```
+
+
+```{r}
+old_ndsr_cols <- grep(
+  "^(Energy|Fat|Carb|Protein|Cholesterol|SFA|Fructose)_(V1|V2|V3|change_)",
+  names(N12_data),
+  value = TRUE
+)
+
+N12_data <- N12_data %>%
+  select(-all_of(old_ndsr_cols)) %>%
+  left_join(
+    NDSR_wide_corrected %>%
+      select(-`Participant ID`),
+    by = "Study.ID"
+  )
+```
+
+
+```{r}
+N12_data %>%
+  summarise(
+    Energy_V1 = mean(Energy_V1),
+    Energy_V2 = mean(Energy_V2),
+    Energy_V3 = mean(Energy_V3),
+
+    Protein_V1 = mean(Protein_V1),
+    Protein_V2 = mean(Protein_V2),
+    Protein_V3 = mean(Protein_V3),
+
+    SFA_V1 = mean(SFA_V1),
+    SFA_V2 = mean(SFA_V2),
+    SFA_V3 = mean(SFA_V3)
+  )
+```
+```{r}
+nutrients <- c(
+  "Energy",
+  "Fat",
+  "Carb",
+  "Protein",
+  "Cholesterol",
+  "SFA",
+  "Fructose"
+)
+
+phases <- c("obs", "int", "difference")
+
+NDSR_change_list <- list()
+
+for (nutrient in nutrients) {
+
+  for (phase in phases) {
+
+    if (phase == "obs") {
+      x1 <- N12_data[[paste0(nutrient, "_V2")]]
+      x2 <- N12_data[[paste0(nutrient, "_V1")]]
+    }
+
+    if (phase == "int") {
+      x1 <- N12_data[[paste0(nutrient, "_V3")]]
+      x2 <- N12_data[[paste0(nutrient, "_V2")]]
+    }
+
+    if (phase == "difference") {
+      x1 <- N12_data[[paste0(nutrient, "_change_int")]]
+      x2 <- N12_data[[paste0(nutrient, "_change_obs")]]
+    }
+
+    keep <- complete.cases(x1, x2)
+    x1 <- x1[keep]
+    x2 <- x2[keep]
+
+    change <- x1 - x2
+
+    test_result <- t.test(
+      x1,
+      x2,
+      paired = TRUE,
+      alternative = "two.sided"
+    )
+
+    NDSR_change_list[[paste(nutrient, phase, sep = "_")]] <-
+      data.frame(
+        Nutrient = nutrient,
+        Phase = phase,
+        N = length(x1),
+        Mean_change = mean(change),
+        SD_change = sd(change),
+        CI_lower = test_result$conf.int[1],
+        CI_upper = test_result$conf.int[2],
+        P_raw = test_result$p.value
+      )
+  }
+}
+
+NDSR_change_results <- bind_rows(NDSR_change_list) %>%
+  mutate(
+    P_FDR = p.adjust(P_raw, method = "BH")
+  )
+
+NDSR_change_results
+```
+
+```{r}
+# ==========================================
+# CORRECTED NDSR NORMALITY CHECKS
+# ==========================================
+
+nutrients <- c(
+  "Energy",
+  "Fat",
+  "Carb",
+  "Protein",
+  "Cholesterol",
+  "SFA",
+  "Fructose"
+)
+
+phases <- c("obs", "int", "difference")
+
+NDSR_normality_list <- list()
+
+for (nutrient in nutrients) {
+
+  for (phase in phases) {
+
+    x <- N12_data[[paste0(nutrient, "_change_", phase)]]
+
+    x <- x[!is.na(x)]
+
+    ks_result <- ks.test(
+      x,
+      "pnorm",
+      mean = mean(x),
+      sd = sd(x)
+    )
+
+    NDSR_normality_list[[paste(nutrient, phase, sep = "_")]] <-
+      data.frame(
+        Nutrient = nutrient,
+        Phase = phase,
+        N = length(x),
+        KS_D = unname(ks_result$statistic),
+        P_normality = ks_result$p.value,
+        Normal = ks_result$p.value >= 0.05
+      )
+  }
+}
+
+NDSR_normality_results <- bind_rows(NDSR_normality_list)
+
+NDSR_normality_results
+```
+
+```{r}
+# ==========================================
+# CORRECTED NDSR COVARIATE ASSOCIATIONS
+# ==========================================
+
+nutrients <- c(
+  "Energy",
+  "Fat",
+  "Carb",
+  "Protein",
+  "Cholesterol",
+  "SFA",
+  "Fructose"
+)
+
+phases <- c("obs", "int", "difference")
+
+results_list <- list()
+
+for (nutrient in nutrients) {
+
+  for (phase in phases) {
+
+    x_name <- paste0(nutrient, "_change_", phase)
+
+    y_name <- switch(
+      phase,
+      obs = "change_obs",
+      int = "change_int",
+      difference = "change_difference"
+    )
+
+    x <- N12_data[[x_name]]
+    y <- N12_data[[y_name]]
+
+    keep <- complete.cases(x, y)
+    x <- x[keep]
+    y <- y[keep]
+
+    ks_result <- ks.test(
+      x,
+      "pnorm",
+      mean = mean(x),
+      sd = sd(x)
+    )
+
+    if (ks_result$p.value < 0.05) {
+
+      cor_result <- cor.test(
+        x,
+        y,
+        method = "spearman",
+        exact = FALSE
+      )
+
+      method_used <- "Spearman"
+
+    } else {
+
+      cor_result <- cor.test(
+        x,
+        y,
+        method = "pearson"
+      )
+
+      method_used <- "Pearson"
+    }
+
+    results_list[[paste(nutrient, phase, sep = "_")]] <-
+      data.frame(
+        Nutrient = nutrient,
+        Phase = phase,
+        N = length(x),
+        KS_p = ks_result$p.value,
+        Method = method_used,
+        Correlation = unname(cor_result$estimate),
+        P_raw = cor_result$p.value
+      )
+  }
+}
+
+NDSR_results <- bind_rows(results_list) %>%
+  mutate(
+    P_FDR = p.adjust(P_raw, method = "BH")
+  )
+
+NDSR_results
+```
+
+```{r}
+NDSR_results %>%
+  filter(Phase == "difference") %>%
+  select(
+    Nutrient,
+    N,
+    Method,
+    Correlation,
+    P_raw,
+    P_FDR
+  )
+```
+
+
+```{r}
+# ==========================================
+# NDSR COMPLETE-RECALL SENSITIVITY ANALYSIS
+# ==========================================
+complete_ids <- NDSR_recall_audit %>%
+  filter(Complete) %>%
+  mutate(
+    Study.ID = as.character(`Participant ID`)
+  ) %>%
+  pull(Study.ID)
+
+N12_complete_ndsr <- N12_data %>%
+  filter(Study.ID %in% complete_ids)
+
+nrow(N12_complete_ndsr)
+```
+
+
+```{r}
+NDSR_complete_list <- list()
+
+for (nutrient in nutrients) {
+
+  for (phase in phases) {
+
+    if (phase == "obs") {
+      x1 <- N12_complete_ndsr[[paste0(nutrient, "_V2")]]
+      x2 <- N12_complete_ndsr[[paste0(nutrient, "_V1")]]
+    }
+
+    if (phase == "int") {
+      x1 <- N12_complete_ndsr[[paste0(nutrient, "_V3")]]
+      x2 <- N12_complete_ndsr[[paste0(nutrient, "_V2")]]
+    }
+
+    if (phase == "difference") {
+      x1 <- N12_complete_ndsr[[paste0(nutrient, "_change_int")]]
+      x2 <- N12_complete_ndsr[[paste0(nutrient, "_change_obs")]]
+    }
+
+    keep <- complete.cases(x1, x2)
+    x1 <- x1[keep]
+    x2 <- x2[keep]
+
+    cat(
+      nutrient,
+      phase,
+      "N =",
+      length(x1),
+      "\n"
+    )
+
+    if (length(x1) < 2) {
+      next
+    }
+
+    change <- x1 - x2
+
+    test_result <- t.test(
+      x1,
+      x2,
+      paired = TRUE
+    )
+
+    NDSR_complete_list[[paste(nutrient, phase, sep = "_")]] <-
+      data.frame(
+        Nutrient = nutrient,
+        Phase = phase,
+        N = length(x1),
+        Mean_change = mean(change),
+        CI_lower = test_result$conf.int[1],
+        CI_upper = test_result$conf.int[2],
+        P_raw = test_result$p.value
+      )
+  }
+}
+
+NDSR_complete_results <- bind_rows(NDSR_complete_list) %>%
+  mutate(
+    P_FDR = p.adjust(P_raw, method = "BH")
+  )
+
+NDSR_complete_results
+```
+
+
+```{r}
+NDSR_complete_list <- list()
+
+for (nutrient in nutrients) {
+
+  for (phase in phases) {
+
+    if (phase == "obs") {
+      x1 <- N12_complete_ndsr[[paste0(nutrient, "_V2")]]
+      x2 <- N12_complete_ndsr[[paste0(nutrient, "_V1")]]
+    }
+
+    if (phase == "int") {
+      x1 <- N12_complete_ndsr[[paste0(nutrient, "_V3")]]
+      x2 <- N12_complete_ndsr[[paste0(nutrient, "_V2")]]
+    }
+
+    if (phase == "difference") {
+      x1 <- N12_complete_ndsr[[paste0(nutrient, "_change_int")]]
+      x2 <- N12_complete_ndsr[[paste0(nutrient, "_change_obs")]]
+    }
+
+    keep <- complete.cases(x1, x2)
+    x1 <- x1[keep]
+    x2 <- x2[keep]
+
+    change <- x1 - x2
+
+    test_result <- t.test(
+      x1,
+      x2,
+      paired = TRUE
+    )
+
+    NDSR_complete_list[[paste(nutrient, phase, sep = "_")]] <-
+      data.frame(
+        Nutrient = nutrient,
+        Phase = phase,
+        N = length(x1),
+        Mean_change = mean(change),
+        CI_lower = test_result$conf.int[1],
+        CI_upper = test_result$conf.int[2],
+        P_raw = test_result$p.value
+      )
+  }
+}
+
+NDSR_complete_results <- bind_rows(NDSR_complete_list) %>%
+  mutate(
+    P_FDR = p.adjust(P_raw, method = "BH")
+  )
+
+NDSR_complete_results
+```
+
+```{r}
+NDSR_complete_results %>%
+  filter(Phase == "difference")
+```
+
+
+```{r}
+# ==========================================
+# MASTER VISIT-LEVEL MISSINGNESS AUDIT
+# ==========================================
+
+audit_vars <- c(
+  # Primary
+  "PDFF.V1", "PDFF.V2", "PDFF.V3",
+
+  # Liver / lipids
+  "ALT.V1", "ALT.V2", "ALT.V3",
+  "AST.V1", "AST.V2", "AST.V3",
+  "GGT.V1", "GGT.V2", "GGT.V3",
+  "CHOL.V1", "CHOL.V2", "CHOL.V3",
+  "LDL.V1", "LDL.V2", "LDL.V3",
+  "HDL.V1", "HDL.V2", "HDL.V3",
+  "TG.V1", "TG.V2", "TG.V3",
+
+  # Glucose metabolism
+  "Glucose.V1", "Glucose.V2", "Glucose.V3",
+  "Insulin.V1", "Insulin.V2", "Insulin.V3",
+
+  # C15:0
+  "V1_C15", "V2_C15", "V3_C15",
+
+  # Anthropometrics / body composition
+  "Height.V1", "Height.V2", "Height.V3",
+  "Weight.V1", "Weight.V2", "Weight.V3",
+  "BMI.V1", "BMI.V2", "BMI.V3",
+  "BMI.Z.V1", "BMI.Z.V2", "BMI.Z.V3",
+  "BF.Pct.V1", "BF.Pct.V2", "BF.Pct.V3",
+
+  # BEVQ
+  "SSB_V1", "SSB_V2", "SSB_V3",
+  "WholeMilk_V1", "WholeMilk_V2", "WholeMilk_V3"
+)
+
+missingness_audit <- data.frame(
+  Variable = audit_vars,
+  N_available = sapply(
+    audit_vars,
+    function(x) sum(!is.na(N12_data[[x]]))
+  ),
+  N_missing = sapply(
+    audit_vars,
+    function(x) sum(is.na(N12_data[[x]]))
+  )
+)
+
+missingness_audit
+```
+
+```{r}
+missingness_audit %>%
+  filter(N_missing > 0)
+```
+
+
+```{r}
+# Number of BEVQ records expected: 20 participants x 3 visits = 60
+bev_data %>%
+  count(Visit)
+
+bev_data %>%
+  summarise(
+    n_rows = n(),
+    n_subjects = n_distinct(Subject.ID),
+    n_subject_visit_pairs =
+      n_distinct(paste(Subject.ID, Visit))
+  )
+```
+
+```{r}
+bev_data %>%
+  summarise(
+    WholeMilk_NA = sum(is.na(Whole_Milk_total)),
+    SSB_NA = sum(is.na(Sugar_Sweetened_Beverage_Total)),
+    ReducedFatMilk_NA = sum(is.na(Reduced_Fat_Milk_total)),
+    LowFatFatFreeMilk_NA = sum(is.na(Low_Fat.Fat_Free_Milk_total)),
+    FruitJuice_NA = sum(is.na(Fruit_Juice_total))
+  )
+```
+```{r}
+bev_data %>%
+  count(Visit)
+
+bev_data %>%
+  summarise(
+    rows = n(),
+    participants = n_distinct(Subject.ID),
+    subject_visit_pairs = n_distinct(paste(Subject.ID, Visit))
+  )
+```
+
+
+Whole fat yogurt intake analysis
+
+```{r}
+# ============================================================
+# WHOLE-MILK YOGURT DESCRIPTIVE ANALYSIS
+# Step 1: authoritative recall-to-study-visit map
+# ============================================================
+
+ndsr_visit_map <- NDSR_corrected %>%
+  transmute(
+    `Participant ID`,
+    `Date of Intake` = as.Date(`Date of Intake`),
+    StudyVisit
+  ) %>%
+  distinct()
+
+# QC
+nrow(ndsr_visit_map)
+table(ndsr_visit_map$StudyVisit)
+```
+
+```{r}
+dairy_raw %>%
+  summarise(
+    across(
+      all_of(wf_yogurt_cols),
+      list(
+        missing = ~sum(is.na(.)),
+        zero = ~sum(. == 0, na.rm = TRUE),
+        positive = ~sum(. > 0, na.rm = TRUE)
+      )
+    )
+  )
+```
+```{r}
+ndsr_visit_map <- NDSR_corrected %>%
+  transmute(
+    `Participant ID`,
+    `Date of Intake` = as.Date(`Date of Intake`),
+    StudyVisit
+  ) %>%
+  distinct()
+
+dairy_yogurt_mapped <- dairy_raw %>%
+  mutate(`Date of Intake` = as.Date(`Date of Intake`)) %>%
+  left_join(
+    ndsr_visit_map,
+    by = c("Participant ID", "Date of Intake")
+  )
+
+dairy_yogurt_mapped %>%
+  summarise(
+    total_rows = n(),
+    matched_rows = sum(!is.na(StudyVisit)),
+    unmatched_rows = sum(is.na(StudyVisit))
+  )
+```
+```{r}
+dairy_yogurt_mapped %>%
+  filter(is.na(StudyVisit)) %>%
+  select(
+    `Participant ID`,
+    `Date of Intake`,
+    all_of(wf_yogurt_cols)
+  ) %>%
+  arrange(`Participant ID`, `Date of Intake`)
+```
+
+```{r}
+# Start with exact mapping
+dairy_yogurt_mapped <- dairy_yogurt %>%
+  left_join(
+    ndsr_visit_map,
+    by = c("Participant ID", "Date of Intake")
+  )
+```
+
+```{r}
+unmatched_dairy <- dairy_yogurt_mapped %>%
+  filter(is.na(StudyVisit)) %>%
+  select(`Participant ID`, `Date of Intake`)
+
+nearest_visit_map <- unmatched_dairy %>%
+  left_join(
+    ndsr_visit_map,
+    by = "Participant ID",
+    suffix = c("_dairy", "_ndsr")
+  ) %>%
+  mutate(
+    date_diff = abs(
+      as.numeric(`Date of Intake_dairy` - `Date of Intake_ndsr`)
+    )
+  ) %>%
+  group_by(`Participant ID`, `Date of Intake_dairy`) %>%
+  slice_min(date_diff, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(
+    `Participant ID`,
+    `Date of Intake` = `Date of Intake_dairy`,
+    StudyVisit_nearest = StudyVisit,
+    date_diff
+  )
+```
+
+```{r}
+dairy_yogurt <- dairy_raw %>%
+  mutate(
+    `Date of Intake` = as.Date(`Date of Intake`)
+  ) %>%
+  select(
+    `Participant ID`,
+    `Date of Intake`,
+    all_of(wf_yogurt_cols)
+  )
+
+dairy_yogurt_mapped <- dairy_yogurt %>%
+  left_join(
+    ndsr_visit_map,
+    by = c("Participant ID", "Date of Intake")
+  )
+```
+
+
+```{r}
+dairy_yogurt_mapped %>%
+  count(is.na(StudyVisit))
+```
+
+```{r}
+nearest_visit_map <- unmatched_dairy %>%
+  left_join(
+    ndsr_visit_map,
+    by = "Participant ID",
+    suffix = c("_dairy", "_ndsr"),
+    relationship = "many-to-many"
+  ) %>%
+  mutate(
+    date_diff = abs(
+      as.numeric(`Date of Intake_dairy` - `Date of Intake_ndsr`)
+    )
+  ) %>%
+  group_by(
+    `Participant ID`,
+    `Date of Intake_dairy`
+  ) %>%
+  slice_min(
+    date_diff,
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  ungroup() %>%
+  select(
+    `Participant ID`,
+    `Date of Intake` = `Date of Intake_dairy`,
+    StudyVisit_nearest = StudyVisit,
+    date_diff
+  )
+```
+
+```{r}
+dairy_yogurt_final <- dairy_yogurt_mapped %>%
+  left_join(
+    nearest_visit_map,
+    by = c("Participant ID", "Date of Intake")
+  ) %>%
+  mutate(
+    StudyVisit_final = case_when(
+      !is.na(StudyVisit) ~ StudyVisit,
+      is.na(StudyVisit) & date_diff <= 14 ~ StudyVisit_nearest,
+      TRUE ~ NA_character_
+    )
+  )
+```
+
+```{r}
+dairy_yogurt_final %>%
+  count(StudyVisit_final, is.na(StudyVisit_final))
+```
+
+```{r}
+dairy_yogurt_final %>%
+  filter(is.na(StudyVisit_final)) %>%
+  select(
+    `Participant ID`,
+    `Date of Intake`,
+    all_of(wf_yogurt_cols),
+    StudyVisit_nearest,
+    date_diff
+  )
+```
+
+
+```{r}
+dairy_yogurt_clean <- dairy_yogurt_final %>%
+  filter(!is.na(StudyVisit_final)) %>%
+  mutate(
+    StudyVisit = StudyVisit_final
+  ) %>%
+  select(
+    `Participant ID`,
+    `Date of Intake`,
+    StudyVisit,
+    all_of(wf_yogurt_cols)
+  )
+```
+
+```{r}
+dairy_yogurt_clean <- dairy_yogurt_clean %>%
+  mutate(
+    WholeFatYogurt = rowSums(
+      across(all_of(wf_yogurt_cols)),
+      na.rm = TRUE
+    ),
+    AnyWholeFatYogurt = WholeFatYogurt > 0
+  )
+```
+
+```{r}
+dairy_yogurt_clean %>%
+  count(StudyVisit, AnyWholeFatYogurt)
+```
+
+```{r}
+participant_yogurt_summary <- dairy_yogurt_clean %>%
+  group_by(`Participant ID`, StudyVisit) %>%
+  summarise(
+    n_recalls = n(),
+    n_yogurt_recalls = sum(AnyWholeFatYogurt),
+    any_yogurt = any(AnyWholeFatYogurt),
+    mean_yogurt = mean(WholeFatYogurt, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r}
+participant_yogurt_summary %>%
+  group_by(StudyVisit) %>%
+  summarise(
+    n_participants = n(),
+    n_any_yogurt = sum(any_yogurt),
+    pct_any_yogurt = 100 * mean(any_yogurt),
+    mean_yogurt_all = mean(mean_yogurt),
+    median_yogurt_all = median(mean_yogurt),
+    .groups = "drop"
+  )
+```
+
+
+```{r}
+participant_yogurt_summary %>%
+  filter(any_yogurt) %>%
+  group_by(StudyVisit) %>%
+  summarise(
+    n_consumers = n(),
+    median_yogurt = median(mean_yogurt),
+    q1_yogurt = quantile(mean_yogurt, 0.25),
+    q3_yogurt = quantile(mean_yogurt, 0.75),
+    min_yogurt = min(mean_yogurt),
+    max_yogurt = max(mean_yogurt),
+    .groups = "drop"
+  )
+```
+
+```{r}
+yogurt_manuscript_table <- participant_yogurt_summary %>%
+  group_by(StudyVisit) %>%
+  summarise(
+    n_participants = n(),
+    n_consumers = sum(any_yogurt),
+    pct_consumers = 100 * mean(any_yogurt),
+    
+    median_consumers = ifelse(
+      n_consumers > 0,
+      median(mean_yogurt[any_yogurt]),
+      NA_real_
+    ),
+    
+    q1_consumers = ifelse(
+      n_consumers > 0,
+      quantile(mean_yogurt[any_yogurt], 0.25),
+      NA_real_
+    ),
+    
+    q3_consumers = ifelse(
+      n_consumers > 0,
+      quantile(mean_yogurt[any_yogurt], 0.75),
+      NA_real_
+    ),
+    
+    min_consumers = ifelse(
+      n_consumers > 0,
+      min(mean_yogurt[any_yogurt]),
+      NA_real_
+    ),
+    
+    max_consumers = ifelse(
+      n_consumers > 0,
+      max(mean_yogurt[any_yogurt]),
+      NA_real_
+    ),
+    
+    .groups = "drop"
+  ) %>%
+  mutate(
+    `Any whole-fat yogurt, n (%)` =
+      paste0(n_consumers, " (", round(pct_consumers), "%)"),
+    
+    `Median (IQR), servings/day` =
+      ifelse(
+        n_consumers == 0,
+        "—",
+        sprintf(
+          "%.2f (%.2f–%.2f)",
+          median_consumers,
+          q1_consumers,
+          q3_consumers
+        )
+      ),
+    
+    `Range, servings/day` =
+      ifelse(
+        n_consumers == 0,
+        "—",
+        sprintf(
+          "%.2f–%.2f",
+          min_consumers,
+          max_consumers
+        )
+      )
+  ) %>%
+  select(
+    StudyVisit,
+    n_participants,
+    `Any whole-fat yogurt, n (%)`,
+    `Median (IQR), servings/day`,
+    `Range, servings/day`
+  )
+
+yogurt_manuscript_table
+```
+
+
+```{r}
+adherence_v3 <- whole_milk_week24 %>%
+  transmute(
+    `Participant ID` = paste0("N", Subject.ID),
+    milk_servings_day = WholeMilk_servings_day,
+    met_target_milk_only = WholeMilk_ge_2_5
+  ) %>%
+  left_join(
+    participant_yogurt_summary %>%
+      filter(StudyVisit == "V3") %>%
+      transmute(
+        `Participant ID`,
+        yogurt_servings_day = mean_yogurt
+      ),
+    by = "Participant ID"
+  ) %>%
+  mutate(
+    yogurt_servings_day = replace_na(yogurt_servings_day, 0),
+    
+    total_wholefat_dairy_servings_day =
+      milk_servings_day + yogurt_servings_day,
+    
+    met_target_total_dairy =
+      total_wholefat_dairy_servings_day >= 2.5,
+    
+    yogurt_changed_adherence =
+      !met_target_milk_only & met_target_total_dairy
+  )
+```
+
+```{r}
+adherence_v3 %>%
+  summarise(
+    n = n(),
+    
+    n_met_milk_only = sum(met_target_milk_only),
+    pct_met_milk_only = 100 * mean(met_target_milk_only),
+    
+    n_met_milk_plus_yogurt = sum(met_target_total_dairy),
+    pct_met_milk_plus_yogurt = 100 * mean(met_target_total_dairy),
+    
+    n_reclassified_by_yogurt = sum(yogurt_changed_adherence)
+  )
+```
+
+
+
+```{r}
+participant_summary <- compliance_84 %>%
+  group_by(Participant_ID) %>%
+  summarise(
+    planned_days = n(),
+
+    observed_days = sum(Complete_Day_Flag == 1, na.rm = TRUE),
+
+    missing_days = planned_days - observed_days,
+
+    total_servings_observed =
+      sum(Total_Dairy_Servings, na.rm = TRUE),
+
+    mean_servings_per_observed_day =
+      mean(
+        Total_Dairy_Servings[Complete_Day_Flag == 1],
+        na.rm = TRUE
+      ),
+
+    days_meeting_2_5 =
+      sum(Meets_2.5_Target_Flag == 1, na.rm = TRUE),
+
+    pct_observed_days_meeting_2_5 =
+      days_meeting_2_5 / observed_days,
+
+    days_at_least_2_0 =
+      sum(At_Least_2.0_Flag == 1, na.rm = TRUE),
+
+    pct_observed_days_at_least_2_0 =
+      days_at_least_2_0 / observed_days,
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    mean_intake_ge_2_5 =
+      mean_servings_per_observed_day >= 2.5,
+
+    mean_intake_ge_2_0 =
+      mean_servings_per_observed_day >= 2.0
+  )
+
+participant_summary
+```
+
+
+```{r}
+cohort_summary <- participant_summary %>%
+  summarise(
+    n = n(),
+
+    median_mean_servings =
+      median(mean_servings_per_observed_day, na.rm = TRUE),
+
+    q1_mean_servings =
+      quantile(mean_servings_per_observed_day, 0.25, na.rm = TRUE),
+
+    q3_mean_servings =
+      quantile(mean_servings_per_observed_day, 0.75, na.rm = TRUE),
+
+    n_mean_ge_2_5 =
+      sum(mean_intake_ge_2_5, na.rm = TRUE),
+
+    pct_mean_ge_2_5 =
+      100 * mean(mean_intake_ge_2_5, na.rm = TRUE),
+
+    n_mean_ge_2_0 =
+      sum(mean_intake_ge_2_0, na.rm = TRUE),
+
+    pct_mean_ge_2_0 =
+      100 * mean(mean_intake_ge_2_0, na.rm = TRUE),
+
+    median_pct_days_goal =
+      median(pct_observed_days_meeting_2_5, na.rm = TRUE),
+
+    q1_pct_days_goal =
+      quantile(pct_observed_days_meeting_2_5, 0.25, na.rm = TRUE),
+
+    q3_pct_days_goal =
+      quantile(pct_observed_days_meeting_2_5, 0.75, na.rm = TRUE)
+  )
+
+cohort_summary
+```
+```{r}
+shapiro.test(
+  participant_summary$mean_servings_per_observed_day
+)
+```
+
+
+```{r}
+participant_summary %>%
+  summarise(
+    median_servings = median(mean_servings_per_observed_day, na.rm = TRUE),
+    q1 = quantile(mean_servings_per_observed_day, 0.25, na.rm = TRUE),
+    q3 = quantile(mean_servings_per_observed_day, 0.75, na.rm = TRUE),
+    min = min(mean_servings_per_observed_day, na.rm = TRUE),
+    max = max(mean_servings_per_observed_day, na.rm = TRUE)
+  )
+```
+```{r}
+participant_summary %>%
+  summarise(
+    median_pct_days_goal =
+      median(pct_observed_days_meeting_2_5, na.rm = TRUE),
+
+    q1_pct_days_goal =
+      quantile(pct_observed_days_meeting_2_5, 0.25, na.rm = TRUE),
+
+    q3_pct_days_goal =
+      quantile(pct_observed_days_meeting_2_5, 0.75, na.rm = TRUE)
+  )
+```
+```{r}
+participant_summary %>%
+  summarise(
+    n_total = n(),
+    n_mean_ge_2_5 = sum(mean_servings_per_observed_day >= 2.5, na.rm = TRUE),
+    pct_mean_ge_2_5 = 100 * mean(mean_servings_per_observed_day >= 2.5, na.rm = TRUE)
+  )
+```
+
+
+```{r}
+# ==========================================
+# MILK / JUICE PHASE-CHANGE ANALYSIS
+# ==========================================
+
+bev_variables <- c(
+  "WholeMilk",
+  "ReducedFatMilk",
+  "LowFatFatFreeMilk",
+  "FruitJuice"
+)
+
+phases <- c("obs", "int", "difference")
+
+bev_change_list <- list()
+
+for (variable in bev_variables) {
+
+  for (phase in phases) {
+
+    if (phase == "obs") {
+      x1 <- N12_data[[paste0(variable, "_V2")]]
+      x2 <- N12_data[[paste0(variable, "_V1")]]
+      change <- N12_data[[paste0(variable, "_change_obs")]]
+    }
+
+    if (phase == "int") {
+      x1 <- N12_data[[paste0(variable, "_V3")]]
+      x2 <- N12_data[[paste0(variable, "_V2")]]
+      change <- N12_data[[paste0(variable, "_change_int")]]
+    }
+
+    if (phase == "difference") {
+      x1 <- N12_data[[paste0(variable, "_change_int")]]
+      x2 <- N12_data[[paste0(variable, "_change_obs")]]
+      change <- N12_data[[paste0(variable, "_change_difference")]]
+    }
+
+    keep <- complete.cases(x1, x2)
+    x1 <- x1[keep]
+    x2 <- x2[keep]
+    change <- change[keep]
+
+    test_result <- wilcox.test(
+      x1,
+      x2,
+      paired = TRUE,
+      exact = FALSE
+    )
+
+    bev_change_list[[paste(variable, phase, sep = "_")]] <-
+      data.frame(
+        Beverage = variable,
+        Phase = phase,
+        N = length(x1),
+        Median_change = median(change),
+        IQR_change = IQR(change),
+        P_raw = test_result$p.value
+      )
+  }
+}
+
+bev_change_results <- do.call(
+  rbind,
+  bev_change_list
+)
+
+bev_change_results$P_FDR <- p.adjust(
+  bev_change_results$P_raw,
+  method = "BH"
+)
+
+rownames(bev_change_results) <- NULL
+
+bev_change_results
+```
+
+```{r}
+# ==========================================
+# WHOLE MILK: MEDIAN + Q1/Q3 FOR PHASE CHANGES
+# ==========================================
+
+whole_milk_summary <- data.frame(
+  Comparison = c(
+    "Observation period",
+    "Intervention period",
+    "Difference between phase changes"
+  ),
+
+  Median_change = c(
+    median(N12_data$WholeMilk_change_obs, na.rm = TRUE),
+    median(N12_data$WholeMilk_change_int, na.rm = TRUE),
+    median(N12_data$WholeMilk_change_difference, na.rm = TRUE)
+  ),
+
+  Q1 = c(
+    quantile(N12_data$WholeMilk_change_obs, 0.25, na.rm = TRUE),
+    quantile(N12_data$WholeMilk_change_int, 0.25, na.rm = TRUE),
+    quantile(N12_data$WholeMilk_change_difference, 0.25, na.rm = TRUE)
+  ),
+
+  Q3 = c(
+    quantile(N12_data$WholeMilk_change_obs, 0.75, na.rm = TRUE),
+    quantile(N12_data$WholeMilk_change_int, 0.75, na.rm = TRUE),
+    quantile(N12_data$WholeMilk_change_difference, 0.75, na.rm = TRUE)
+  )
+)
+
+whole_milk_summary
+```
+
+
+
+### Beverage Intake Interpretation
+
+Beverage intake was assessed at baseline (V1), week 12 (V2), and week 24 (V3). For beverage categories in which NA represented no reported intake, NA values were recoded as 0 before analysis. Whole milk, reduced-fat milk, low-fat/fat-free milk, and fruit juice were evaluated to characterize changes in beverage consumption during the dietary intervention.
+
+Because these beverage variables were highly zero-inflated and non-normally distributed, phase-specific changes were evaluated using paired Wilcoxon signed-rank tests comparing V2 with V1 for the observation period, V3 with V2 for the intervention period, and intervention-period change with observation-period change. Median within-participant changes and interquartile ranges are reported. Because 12 beverage-change tests were performed, Benjamini-Hochberg false discovery rate correction was applied.
+
+Whole-milk intake was unchanged during the observation period but increased markedly during the intervention period (median change = +130 oz/week; FDR-adjusted p = 0.0005). The intervention-period increase was also significantly greater than the preceding observation-period change (median difference in changes = +148 oz/week; FDR-adjusted p = 0.0005). Reduced-fat milk intake decreased during intervention (median change = -8 oz/week; FDR-adjusted p = 0.0096). Low-fat/fat-free milk and fruit juice also decreased during intervention, but these changes did not remain statistically significant after FDR correction. None of the beverage categories changed significantly during the observation period.
+
+Overall, beverage intake demonstrated a clear intervention-specific shift toward whole-milk consumption, supporting uptake of the prescribed whole-dairy intervention.
+
+
+```{r}
+# Recalculate body-composition changes from raw visit data
+
+N12_data$Height_change_obs <- N12_data$Height.V2 - N12_data$Height.V1
+N12_data$Height_change_int <- N12_data$Height.V3 - N12_data$Height.V2
+N12_data$Height_change_difference <- 
+  N12_data$Height_change_int - N12_data$Height_change_obs
+
+N12_data$Weight_change_obs <- N12_data$Weight.V2 - N12_data$Weight.V1
+N12_data$Weight_change_int <- N12_data$Weight.V3 - N12_data$Weight.V2
+N12_data$Weight_change_difference <- 
+  N12_data$Weight_change_int - N12_data$Weight_change_obs
+
+N12_data$BMI_change_obs <- N12_data$BMI.V2 - N12_data$BMI.V1
+N12_data$BMI_change_int <- N12_data$BMI.V3 - N12_data$BMI.V2
+N12_data$BMI_change_difference <- 
+  N12_data$BMI_change_int - N12_data$BMI_change_obs
+
+N12_data$BMIZ_change_obs <- N12_data$BMI.Z.V2 - N12_data$BMI.Z.V1
+N12_data$BMIZ_change_int <- N12_data$BMI.Z.V3 - N12_data$BMI.Z.V2
+N12_data$BMIZ_change_difference <- 
+  N12_data$BMIZ_change_int - N12_data$BMIZ_change_obs
+```
+
+
+```{r}
+N12_data[, c(
+  "Study.ID",
+  "Body.Fat.V1", "BF.Pct.V1",
+  "Body.Fat.V2", "BF.Pct.V2",
+  "Body.Fat.V3", "BF.Pct.V3"
+)]
+```
+
+```{r}
+summary(N12_data[, c(
+  "Body.Fat.V1", "BF.Pct.V1",
+  "Body.Fat.V2", "BF.Pct.V2",
+  "Body.Fat.V3", "BF.Pct.V3"
+)])
+```
+
+
+```{r}
+# ==========================================
+# NDSR PHASE-CHANGE ANALYSIS
+# ==========================================
+
+nutrients <- c(
+  "Energy",
+  "Fat",
+  "Carb",
+  "Protein",
+  "Cholesterol",
+  "SFA",
+  "Fructose"
+)
+
+phases <- c("obs", "int", "difference")
+
+NDSR_change_list <- list()
+
+for (nutrient in nutrients) {
+
+  for (phase in phases) {
+
+    if (phase == "obs") {
+      x1 <- N12_data[[paste0(nutrient, "_V2")]]
+      x2 <- N12_data[[paste0(nutrient, "_V1")]]
+    }
+
+    if (phase == "int") {
+      x1 <- N12_data[[paste0(nutrient, "_V3")]]
+      x2 <- N12_data[[paste0(nutrient, "_V2")]]
+    }
+
+    if (phase == "difference") {
+      x1 <- N12_data[[paste0(nutrient, "_change_int")]]
+      x2 <- N12_data[[paste0(nutrient, "_change_obs")]]
+    }
+
+    keep <- complete.cases(x1, x2)
+    x1 <- x1[keep]
+    x2 <- x2[keep]
+
+    change <- x1 - x2
+
+    test_result <- t.test(
+      x1,
+      x2,
+      paired = TRUE,
+      alternative = "two.sided"
+    )
+
+    NDSR_change_list[[paste(nutrient, phase, sep = "_")]] <-
+      data.frame(
+        Nutrient = nutrient,
+        Phase = phase,
+        N = length(x1),
+        Mean_change = mean(change),
+        SD_change = sd(change),
+        CI_lower = test_result$conf.int[1],
+        CI_upper = test_result$conf.int[2],
+        P_raw = test_result$p.value
+      )
+  }
+}
+
+NDSR_change_results <- do.call(
+  rbind,
+  NDSR_change_list
+)
+
+NDSR_change_results$P_FDR <- p.adjust(
+  NDSR_change_results$P_raw,
+  method = "BH"
+)
+
+rownames(NDSR_change_results) <- NULL
+
+NDSR_change_results
+```
+
+### NDSR Dietary Change Analysis
+
+Dietary intake was assessed using participant-level mean NDSR intake at baseline (V1), week 12 (V2), and week 24 (V3). For each nutrient, observation-period change was defined as V2 − V1 and intervention-period change as V3 − V2.
+
+Because the nutrient-change distributions met the protocol-style normality criterion, phase-specific changes were evaluated using paired-sample t-tests comparing V2 with V1 for the observation period, V3 with V2 for the intervention period, and intervention-period change with observation-period change. Mean within-participant changes, standard deviations, 95% confidence intervals, and two-sided p-values are reported. Because 21 nutrient-change comparisons were evaluated, Benjamini-Hochberg false discovery rate (FDR) correction was applied.
+
+No dietary variable showed a statistically significant change after FDR correction. Energy, total fat, carbohydrate, cholesterol, saturated fat, and fructose intake remained stable across study phases. Protein intake increased by a mean of 8.44 g/day during the intervention period (95% CI, -0.23 to 17.11; raw p = 0.056), compared with a mean change of -3.16 g/day during the observation period. The intervention-period change exceeded the observation-period change by 11.60 g/day (95% CI, -2.73 to 25.92; raw p = 0.107), but this difference was not statistically significant.
+
+Thus, the analysis did not identify a statistically significant phase-specific change in the selected NDSR dietary variables after correction for multiple testing.
+
+```{r}
+# ==========================================
+# NDSR COVARIATE ASSOCIATION ANALYSIS
+# ==========================================
+
+nutrients <- c(
+  "Energy",
+  "Fat",
+  "Carb",
+  "Protein",
+  "Cholesterol",
+  "SFA",
+  "Fructose"
+)
+
+phases <- c("obs", "int", "difference")
+
+results_list <- list()
+
+for (nutrient in nutrients) {
+
+  for (phase in phases) {
+
+    # NDSR change variable
+    x_name <- paste0(nutrient, "_change_", phase)
+
+    # Corresponding MRI-PDFF change variable
+    y_name <- switch(
+      phase,
+      obs = "change_obs",
+      int = "change_int",
+      difference = "change_difference"
+    )
+    
+    cat(
+  "Correlating:", x_name,
+  "with", y_name, "\n"
+)
+  
+
+    x <- N12_data[[x_name]]
+    y <- N12_data[[y_name]]
+
+    # Keep complete pairs
+    keep <- complete.cases(x, y)
+    x <- x[keep]
+    y <- y[keep]
+
+    # Protocol-style normality check for covariate change
+    ks_result <- ks.test(
+      x,
+      "pnorm",
+      mean = mean(x),
+      sd = sd(x)
+    )
+
+    # If non-normal, use Spearman; otherwise Pearson
+    if (ks_result$p.value < 0.05) {
+
+      cor_result <- cor.test(
+        x,
+        y,
+        method = "spearman",
+        exact = FALSE
+      )
+
+      method_used <- "Spearman"
+
+    } else {
+
+      cor_result <- cor.test(
+        x,
+        y,
+        method = "pearson"
+      )
+
+      method_used <- "Pearson"
+    }
+
+    results_list[[paste(nutrient, phase, sep = "_")]] <- data.frame(
+      Nutrient = nutrient,
+      Phase = phase,
+      N = length(x),
+      KS_p = ks_result$p.value,
+      Method = method_used,
+      Correlation = unname(cor_result$estimate),
+      P_raw = cor_result$p.value
+    )
+  }
+}
+
+NDSR_results <- do.call(rbind, results_list)
+
+# FDR adjustment because there are >6 tests
+NDSR_results$P_FDR <- p.adjust(
+  NDSR_results$P_raw,
+  method = "BH"
+)
+
+rownames(NDSR_results) <- NULL
+
+NDSR_results
+```
+
+NDSR covariate results: Changes in total energy, total fat, carbohydrate, protein, cholesterol, saturated fat, and fructose intake were evaluated in relation to corresponding changes in MRI-PDFF during the observation period, intervention period, and between-phase difference. All dietary-change variables met the prespecified normality criterion and were therefore evaluated using Pearson correlations. No NDSR variable was significantly associated with MRI-PDFF change after false discovery rate adjustment; therefore, no NDSR covariate was identified as important for subsequent mixed-effects modeling.
+
+```{r}
+range(N12_data$BF.Pct.V1, na.rm = TRUE)
+range(N12_data$BF.Pct.V2, na.rm = TRUE)
+range(N12_data$BF.Pct.V3, na.rm = TRUE)
+```
+
+```{r}
+colSums(is.na(N12_data[, c(
+  "Height.V1", "Height.V2", "Height.V3",
+  "Weight.V1", "Weight.V2", "Weight.V3",
+  "BMI.V1", "BMI.V2", "BMI.V3",
+  "BMI.Z.V1", "BMI.Z.V2", "BMI.Z.V3",
+  "BF.Pct.V1", "BF.Pct.V2", "BF.Pct.V3"
+)]))
+```
+```{r}
+# ==========================================
+# BODY FAT PERCENTAGE
+# Convert proportion to percentage points
+# ==========================================
+
+N12_data <- N12_data %>%
+  mutate(
+    BFPercent_V1 = BF.Pct.V1 * 100,
+    BFPercent_V2 = BF.Pct.V2 * 100,
+    BFPercent_V3 = BF.Pct.V3 * 100,
+
+    BFPercent_change_obs = BFPercent_V2 - BFPercent_V1,
+    BFPercent_change_int = BFPercent_V3 - BFPercent_V2,
+    BFPercent_change_difference =
+      BFPercent_change_int - BFPercent_change_obs
+  )
+```
+
+```{r}
+# ==========================================
+# BODY COMPOSITION NORMALITY SCREEN
+# Shapiro-Wilk used because several change
+# variables contain ties, making standard KS
+# testing inappropriate.
+# ==========================================
+
+bodycomp <- c(
+  "Height",
+  "Weight",
+  "BMI",
+  "BMIZ",
+  "BFPercent"
+)
+
+phases <- c("obs", "int", "difference")
+
+body_normality_list <- list()
+
+for (variable in bodycomp) {
+
+  for (phase in phases) {
+
+    change_name <- paste0(variable, "_change_", phase)
+
+    x <- N12_data[[change_name]]
+    x <- x[!is.na(x)]
+
+    shapiro_result <- shapiro.test(x)
+
+    body_normality_list[[paste(variable, phase, sep = "_")]] <-
+      data.frame(
+        Variable = variable,
+        Phase = phase,
+        N = length(x),
+        Shapiro_p = shapiro_result$p.value,
+        Normal = ifelse(
+          shapiro_result$p.value < 0.05,
+          "No",
+          "Yes"
+        )
+      )
+  }
+}
+
+bodycomp_normality <- do.call(
+  rbind,
+  body_normality_list
+)
+
+rownames(bodycomp_normality) <- NULL
+
+bodycomp_normality
+```
+```{r}
+par(mfrow = c(3, 5))
+
+for (variable in bodycomp) {
+  for (phase in phases) {
+
+    x <- N12_data[[paste0(variable, "_change_", phase)]]
+
+    qqnorm(
+      x,
+      main = paste(variable, phase)
+    )
+    qqline(x)
+  }
+}
+
+par(mfrow = c(1, 1))
+```
+
+```{r}
+N12_data %>%
+  select(
+    Study.ID,
+    BMI.Z.V1,
+    BMI.Z.V2,
+    BMI.Z.V3,
+    BMIZ_change_obs,
+    BMIZ_change_int,
+    BMIZ_change_difference
+  ) %>%
+  arrange(desc(abs(BMIZ_change_obs)))
+```
+```{r}
+N12_data %>%
+  select(
+    Study.ID,
+    BMI.Z.V1,
+    BMI.Z.V2,
+    BMI.Z.V3,
+    BMIZ_change_obs,
+    BMIZ_change_int,
+    BMIZ_change_difference
+  ) %>%
+  arrange(desc(abs(BMIZ_change_difference)))
+```
+```{r}
+# ==========================================
+# BODY COMPOSITION PHASE-CHANGE ANALYSIS
+# ==========================================
+
+body_map <- data.frame(
+  Variable = c(
+    "Height",
+    "Weight",
+    "BMI",
+    "BMIZ",
+    "BFPercent"
+  ),
+  V1 = c(
+    "Height.V1",
+    "Weight.V1",
+    "BMI.V1",
+    "BMI.Z.V1",
+    "BFPercent_V1"
+  ),
+  V2 = c(
+    "Height.V2",
+    "Weight.V2",
+    "BMI.V2",
+    "BMI.Z.V2",
+    "BFPercent_V2"
+  ),
+  V3 = c(
+    "Height.V3",
+    "Weight.V3",
+    "BMI.V3",
+    "BMI.Z.V3",
+    "BFPercent_V3"
+  ),
+  ChangePrefix = c(
+    "Height",
+    "Weight",
+    "BMI",
+    "BMIZ",
+    "BFPercent"
+  )
+)
+
+phases <- c("obs", "int", "difference")
+
+body_change_list <- list()
+
+for (i in 1:nrow(body_map)) {
+
+  variable <- body_map$Variable[i]
+  prefix <- body_map$ChangePrefix[i]
+
+  for (phase in phases) {
+
+    if (phase == "obs") {
+
+      x1 <- N12_data[[body_map$V2[i]]]
+      x2 <- N12_data[[body_map$V1[i]]]
+      change <- N12_data[[paste0(prefix, "_change_obs")]]
+
+    } else if (phase == "int") {
+
+      x1 <- N12_data[[body_map$V3[i]]]
+      x2 <- N12_data[[body_map$V2[i]]]
+      change <- N12_data[[paste0(prefix, "_change_int")]]
+
+    } else if (phase == "difference") {
+
+      x1 <- N12_data[[paste0(prefix, "_change_int")]]
+      x2 <- N12_data[[paste0(prefix, "_change_obs")]]
+      change <- N12_data[[paste0(prefix, "_change_difference")]]
+
+    }
+
+    # Keep complete paired observations
+    keep <- complete.cases(x1, x2)
+
+    x1 <- x1[keep]
+    x2 <- x2[keep]
+    change <- change[keep]
+
+    # Use the normality decision already made
+    normal_flag <- bodycomp_normality$Normal[
+      bodycomp_normality$Variable == variable &
+      bodycomp_normality$Phase == phase
+    ]
+
+    if (normal_flag == "Yes") {
+
+      test_result <- t.test(
+        x1,
+        x2,
+        paired = TRUE,
+        alternative = "two.sided"
+      )
+
+      result_row <- data.frame(
+        Variable = variable,
+        Phase = phase,
+        N = length(x1),
+        Method = "Paired t-test",
+        Estimate = mean(change),
+        Spread = sd(change),
+        CI_lower = test_result$conf.int[1],
+        CI_upper = test_result$conf.int[2],
+        P_raw = test_result$p.value
+      )
+
+    } else {
+
+      test_result <- wilcox.test(
+        x1,
+        x2,
+        paired = TRUE,
+        exact = FALSE
+      )
+
+      result_row <- data.frame(
+        Variable = variable,
+        Phase = phase,
+        N = length(x1),
+        Method = "Paired Wilcoxon",
+        Estimate = median(change),
+        Spread = IQR(change),
+        CI_lower = NA,
+        CI_upper = NA,
+        P_raw = test_result$p.value
+      )
+    }
+
+    body_change_list[[paste(variable, phase, sep = "_")]] <-
+      result_row
+  }
+}
+
+bodycomp_change_results <- do.call(
+  rbind,
+  body_change_list
+)
+
+# 15 tests -> FDR correction
+bodycomp_change_results$P_FDR <- p.adjust(
+  bodycomp_change_results$P_raw,
+  method = "BH"
+)
+
+rownames(bodycomp_change_results) <- NULL
+
+bodycomp_change_results
+```
+
+### Body Composition Change Analysis
+
+Body composition was assessed at baseline (V1), week 12 (V2), and week 24 (V3). Body-fat proportion measured by BIA was converted to percentage points for interpretability. Observation-period change was defined as V2 − V1 and intervention-period change as V3 − V2.
+
+Normality of the within-participant change distributions was evaluated using Shapiro-Wilk tests and Q-Q plots. Comparisons with approximately normal change distributions were evaluated using paired-sample t-tests; comparisons with evidence of non-normality were evaluated using paired Wilcoxon signed-rank tests. The difference between intervention- and observation-period changes was evaluated in the same manner. Because 15 body-composition comparisons were performed, Benjamini-Hochberg false discovery rate (FDR) correction was applied.
+
+Height increased during the observation period (mean change = 0.685; FDR-adjusted p = 0.044), although the amount of height change did not differ between the observation and intervention periods (FDR-adjusted p = 1.000). Weight also increased during the observation period (median change = 0.9 kg; FDR-adjusted p = 0.044), but the difference between intervention- and observation-period weight changes was not significant (FDR-adjusted p = 0.376). BMI, BMI z-score, and body-fat percentage showed no statistically significant phase-specific changes after FDR correction.
+
+Thus, although expected longitudinal changes in height and weight occurred, there was no statistically significant evidence that the intervention altered the trajectory of the measured body-composition variables relative to the preceding observation period.
+
+
+```{r}
+# ==========================================
+# BODY COMPOSITION ASSOCIATION WITH MRI-PDFF
+# ==========================================
+
+bodycomp <- c(
+  "Height",
+  "Weight",
+  "BMI",
+  "BMIZ",
+  "BFPercent"
+)
+
+phases <- c("obs", "int", "difference")
+
+body_cor_list <- list()
+
+for (variable in bodycomp) {
+
+  for (phase in phases) {
+
+    # Body-composition change
+    x_name <- paste0(variable, "_change_", phase)
+
+    # Corresponding MRI-PDFF change
+    y_name <- switch(
+      phase,
+      obs = "change_obs",
+      int = "change_int",
+      difference = "change_difference"
+    )
+
+    x <- N12_data[[x_name]]
+    y <- N12_data[[y_name]]
+
+    keep <- complete.cases(x, y)
+    x <- x[keep]
+    y <- y[keep]
+
+    # Use previously determined normality status
+    normal_flag <- bodycomp_normality$Normal[
+      bodycomp_normality$Variable == variable &
+      bodycomp_normality$Phase == phase
+    ]
+
+    if (normal_flag == "Yes") {
+
+      cor_result <- cor.test(
+        x,
+        y,
+        method = "pearson"
+      )
+
+      method_used <- "Pearson"
+
+    } else {
+
+      cor_result <- cor.test(
+        x,
+        y,
+        method = "spearman",
+        exact = FALSE
+      )
+
+      method_used <- "Spearman"
+    }
+
+    body_cor_list[[paste(variable, phase, sep = "_")]] <-
+      data.frame(
+        Variable = variable,
+        Phase = phase,
+        N = length(x),
+        Method = method_used,
+        Correlation = unname(cor_result$estimate),
+        P_raw = cor_result$p.value
+      )
+  }
+}
+
+bodycomp_cor_results <- do.call(
+  rbind,
+  body_cor_list
+)
+
+# 15 association tests -> FDR
+bodycomp_cor_results$P_FDR <- p.adjust(
+  bodycomp_cor_results$P_raw,
+  method = "BH"
+)
+
+rownames(bodycomp_cor_results) <- NULL
+
+bodycomp_cor_results
+```
+
+### Body Composition Association With MRI-PDFF
+
+Associations between phase-specific changes in body composition and corresponding changes in MRI-PDFF were evaluated using Pearson correlations when the body-composition change distribution was approximately normal and Spearman rank correlations when normality was violated. Observation-period changes were correlated with observation-period MRI-PDFF change, intervention-period changes with intervention-period MRI-PDFF change, and differences between phase-specific body-composition changes with the corresponding difference in MRI-PDFF changes. Because 15 body-composition association tests were performed, Benjamini-Hochberg false discovery rate (FDR) correction was applied.
+
+No body-composition association remained statistically significant after FDR correction. The strongest association was observed during the intervention period for body-fat percentage (Pearson r = 0.606; raw p = 0.0046; FDR-adjusted p = 0.069), indicating that greater decreases in body-fat percentage tended to accompany greater decreases in MRI-PDFF. Observation-period BMI change (r = 0.454; raw p = 0.044; FDR-adjusted p = 0.211) and intervention-period BMI z-score change (r = 0.501; raw p = 0.024; FDR-adjusted p = 0.182) also showed nominal associations that did not remain significant after correction.
+
+Thus, no body-composition measure was identified as a statistically significant covariate of MRI-PDFF change after correction for multiple comparisons.
+
+
+### Covariate Screening Summary
+
+The original protocol prespecified body composition, dietary intake assessed by NDSR, and beverage intake assessed by BEVQ-15 as potential covariate domains. For this analysis, longitudinal covariates were operationalized as within-participant changes over the observation period (V2 − V1), intervention period (V3 − V2), and the difference between phase-specific changes. Each covariate change was evaluated in relation to the corresponding MRI-PDFF change.
+
+For continuous covariates with approximately normal change distributions, Pearson correlations were used; when normality was violated, Spearman rank correlations were used. Multiplicity adjustment followed the protocol-specified approach, with Holm adjustment for the three SSB association tests and Benjamini-Hochberg false discovery rate (FDR) correction for the larger NDSR and body-composition test families.
+
+For the BEVQ-15 domain, sugar-sweetened beverage intake was selected as the beverage covariate for association with MRI-PDFF. No SSB association with MRI-PDFF change was statistically significant after Holm correction. For the NDSR domain, total energy, total fat, carbohydrate, protein, cholesterol, saturated fat, and fructose were evaluated; no dietary association remained significant after FDR correction. For body composition, height, weight, BMI, BMI z-score, and body-fat percentage were evaluated; no association remained statistically significant after FDR correction.
+
+The strongest body-composition association was between intervention-period change in body-fat percentage and intervention-period change in MRI-PDFF (r = 0.606; raw p = 0.0046), but this did not remain statistically significant after FDR correction (adjusted p = 0.069).
+
+Using an adjusted p-value < 0.05 as the operational criterion for identifying an important covariate, no covariate was identified as important in the protocol-prespecified covariate domains. Therefore, the covariate-screening step did not identify an adjustment variable for subsequent mixed-effects modeling.
+
+The original protocol prespecified the covariate domains but did not specify the exact longitudinal representation of each covariate, the individual NDSR- or BEVQ-15-derived variables to be tested, or a numerical threshold defining an “important” covariate. These operational definitions were specified before the corresponding association analyses were conducted.
+
+```{r}
+secondary_vars <- c(
+  "ALT",
+  "AST",
+  "GGT",
+  "CHOL",
+  "LDL",
+  "HDL",
+  "TG"
+)
+```
+
+
+Observation:     V2 vs V1
+Intervention:    V3 vs V2
+Phase difference: (V3-V2) vs (V2-V1)
+
+```{r}
+# ==========================================
+# SECONDARY CLINICAL OUTCOMES
+# Create phase-specific changes
+# ==========================================
+
+secondary_vars <- c(
+  "ALT",
+  "AST",
+  "GGT",
+  "CHOL",
+  "LDL",
+  "HDL",
+  "TG"
+)
+
+for (variable in secondary_vars) {
+
+  N12_data[[paste0(variable, "_change_obs")]] <-
+    N12_data[[paste0(variable, ".V2")]] -
+    N12_data[[paste0(variable, ".V1")]]
+
+  N12_data[[paste0(variable, "_change_int")]] <-
+    N12_data[[paste0(variable, ".V3")]] -
+    N12_data[[paste0(variable, ".V2")]]
+
+  N12_data[[paste0(variable, "_change_difference")]] <-
+    N12_data[[paste0(variable, "_change_int")]] -
+    N12_data[[paste0(variable, "_change_obs")]]
+}
+```
+
+```{r}
+secondary_columns <- unlist(
+  lapply(
+    secondary_vars,
+    function(x) c(
+      paste0(x, ".V1"),
+      paste0(x, ".V2"),
+      paste0(x, ".V3")
+    )
+  )
+)
+
+colSums(is.na(N12_data[, secondary_columns]))
+```
+
+```{r}
+# ==========================================
+# SECONDARY OUTCOMES: NORMALITY OF CHANGES
+# ==========================================
+
+secondary_normality_list <- list()
+
+for (variable in secondary_vars) {
+
+  for (phase in c("obs", "int", "difference")) {
+
+    x <- N12_data[[paste0(variable, "_change_", phase)]]
+
+    shapiro_result <- shapiro.test(x)
+
+    secondary_normality_list[[paste(variable, phase, sep = "_")]] <-
+      data.frame(
+        Variable = variable,
+        Phase = phase,
+        N = length(x),
+        Shapiro_p = shapiro_result$p.value,
+        Normal = ifelse(shapiro_result$p.value >= 0.05, "Yes", "No")
+      )
+  }
+}
+
+secondary_normality <- do.call(
+  rbind,
+  secondary_normality_list
+)
+
+rownames(secondary_normality) <- NULL
+
+secondary_normality
+```
+
+```{r}
+# ==========================================
+# SECONDARY OUTCOMES: Q-Q PLOTS
+# ==========================================
+
+qq_vars <- c(
+  "ALT_change_obs",
+  "ALT_change_difference",
+  "AST_change_obs",
+  "AST_change_int",
+  "AST_change_difference",
+  "GGT_change_int",
+  "LDL_change_obs",
+  "TG_change_difference"
+)
+
+par(mfrow = c(2, 4))
+
+for (v in qq_vars) {
+  qqnorm(
+    N12_data[[v]],
+    main = v
+  )
+  qqline(N12_data[[v]])
+}
+
+par(mfrow = c(1, 1))
+```
+
+ALT:   obs Wilcoxon | int t-test | difference Wilcoxon
+AST:   obs Wilcoxon | int t-test | difference Wilcoxon
+GGT:   obs t-test   | int Wilcoxon | difference t-test
+CHOL:  all t-tests
+LDL:   obs Wilcoxon | int t-test | difference t-test
+HDL:   all t-tests
+TG:    obs t-test   | int t-test | difference Wilcoxon
+
+```{r}
+# ==========================================
+# SECONDARY OUTCOMES: PAIRED PHASE ANALYSES
+# ==========================================
+
+test_map <- data.frame(
+  Variable = rep(c("ALT", "AST", "GGT", "CHOL", "LDL", "HDL", "TG"), each = 3),
+  Phase = rep(c("obs", "int", "difference"), times = 7),
+  Method = c(
+    # ALT
+    "Wilcoxon", "t-test", "Wilcoxon",
+
+    # AST
+    "Wilcoxon", "t-test", "Wilcoxon",
+
+    # GGT
+    "t-test", "Wilcoxon", "t-test",
+
+    # CHOL
+    "t-test", "t-test", "t-test",
+
+    # LDL
+    "Wilcoxon", "t-test", "t-test",
+
+    # HDL
+    "t-test", "t-test", "t-test",
+
+    # TG
+    "t-test", "t-test", "Wilcoxon"
+  )
+)
+
+secondary_results_list <- list()
+
+for (i in 1:nrow(test_map)) {
+
+  variable <- test_map$Variable[i]
+  phase <- test_map$Phase[i]
+  method <- test_map$Method[i]
+
+  if (phase == "obs") {
+
+    x1 <- N12_data[[paste0(variable, ".V2")]]
+    x2 <- N12_data[[paste0(variable, ".V1")]]
+    change <- N12_data[[paste0(variable, "_change_obs")]]
+
+  } else if (phase == "int") {
+
+    x1 <- N12_data[[paste0(variable, ".V3")]]
+    x2 <- N12_data[[paste0(variable, ".V2")]]
+    change <- N12_data[[paste0(variable, "_change_int")]]
+
+  } else {
+
+    x1 <- N12_data[[paste0(variable, "_change_int")]]
+    x2 <- N12_data[[paste0(variable, "_change_obs")]]
+    change <- N12_data[[paste0(variable, "_change_difference")]]
+  }
+
+  keep <- complete.cases(x1, x2)
+
+  x1 <- x1[keep]
+  x2 <- x2[keep]
+  change <- change[keep]
+
+  if (method == "t-test") {
+
+    test_result <- t.test(
+      x1,
+      x2,
+      paired = TRUE,
+      alternative = "two.sided"
+    )
+
+    result_row <- data.frame(
+      Variable = variable,
+      Phase = phase,
+      N = length(x1),
+      Method = "Paired t-test",
+      Estimate = mean(change),
+      Spread = sd(change),
+      CI_lower = test_result$conf.int[1],
+      CI_upper = test_result$conf.int[2],
+      P_raw = test_result$p.value
+    )
+
+  } else {
+
+    test_result <- wilcox.test(
+      x1,
+      x2,
+      paired = TRUE,
+      exact = FALSE
+    )
+
+    result_row <- data.frame(
+      Variable = variable,
+      Phase = phase,
+      N = length(x1),
+      Method = "Paired Wilcoxon",
+      Estimate = median(change),
+      Spread = IQR(change),
+      CI_lower = NA,
+      CI_upper = NA,
+      P_raw = test_result$p.value
+    )
+  }
+
+  secondary_results_list[[paste(variable, phase, sep = "_")]] <-
+    result_row
+}
+
+secondary_results <- do.call(
+  rbind,
+  secondary_results_list
+)
+
+# 21 tests -> FDR correction
+secondary_results$P_FDR <- p.adjust(
+  secondary_results$P_raw,
+  method = "BH"
+)
+
+rownames(secondary_results) <- NULL
+
+secondary_results
+```
+```{r}
+# ==========================================
+# SECONDARY OUTCOMES: PAIRED PHASE ANALYSES
+# ==========================================
+
+test_map <- data.frame(
+  Variable = rep(c("ALT", "AST", "GGT", "CHOL", "LDL", "HDL", "TG"), each = 3),
+  Phase = rep(c("obs", "int", "difference"), times = 7),
+  Method = c(
+    # ALT
+    "Wilcoxon", "t-test", "Wilcoxon",
+
+    # AST
+    "Wilcoxon", "t-test", "Wilcoxon",
+
+    # GGT
+    "t-test", "Wilcoxon", "t-test",
+
+    # CHOL
+    "t-test", "t-test", "t-test",
+
+    # LDL
+    "Wilcoxon", "t-test", "t-test",
+
+    # HDL
+    "t-test", "t-test", "t-test",
+
+    # TG
+    "t-test", "t-test", "Wilcoxon"
+  )
+)
+
+secondary_results_list <- list()
+
+for (i in 1:nrow(test_map)) {
+
+  variable <- test_map$Variable[i]
+  phase <- test_map$Phase[i]
+  method <- test_map$Method[i]
+
+  # ------------------------------------------
+  # Define paired values and change score
+  # ------------------------------------------
+
+  if (phase == "obs") {
+
+    x1 <- N12_data[[paste0(variable, ".V2")]]
+    x2 <- N12_data[[paste0(variable, ".V1")]]
+    change <- N12_data[[paste0(variable, "_change_obs")]]
+
+  } else if (phase == "int") {
+
+    x1 <- N12_data[[paste0(variable, ".V3")]]
+    x2 <- N12_data[[paste0(variable, ".V2")]]
+    change <- N12_data[[paste0(variable, "_change_int")]]
+
+  } else {
+
+    x1 <- N12_data[[paste0(variable, "_change_int")]]
+    x2 <- N12_data[[paste0(variable, "_change_obs")]]
+    change <- N12_data[[paste0(variable, "_change_difference")]]
+  }
+
+  # Keep complete paired observations only
+  keep <- complete.cases(x1, x2, change)
+
+  x1 <- x1[keep]
+  x2 <- x2[keep]
+  change <- change[keep]
+
+  # ------------------------------------------
+  # Paired t-test
+  # ------------------------------------------
+
+  if (method == "t-test") {
+
+    test_result <- t.test(
+      x1,
+      x2,
+      paired = TRUE,
+      alternative = "two.sided"
+    )
+
+    result_row <- data.frame(
+      Variable = variable,
+      Phase = phase,
+      N = length(change),
+      Method = "Paired t-test",
+
+      # Mean change
+      Estimate = mean(change),
+
+      # SD of change score
+      SD = sd(change),
+
+      # Quartiles not applicable
+      Q1 = NA_real_,
+      Q3 = NA_real_,
+
+      # 95% CI for mean change
+      CI_lower = test_result$conf.int[1],
+      CI_upper = test_result$conf.int[2],
+
+      P_raw = test_result$p.value
+    )
+
+  # ------------------------------------------
+  # Paired Wilcoxon signed-rank test
+  # ------------------------------------------
+
+  } else {
+
+    test_result <- wilcox.test(
+      x1,
+      x2,
+      paired = TRUE,
+      alternative = "two.sided",
+      exact = FALSE
+    )
+
+    change_quartiles <- quantile(
+      change,
+      probs = c(0.25, 0.75),
+      na.rm = TRUE,
+      names = FALSE
+    )
+
+    result_row <- data.frame(
+      Variable = variable,
+      Phase = phase,
+      N = length(change),
+      Method = "Paired Wilcoxon",
+
+      # Median change
+      Estimate = median(change, na.rm = TRUE),
+
+      # SD not applicable
+      SD = NA_real_,
+
+      # 25th and 75th percentiles of change score
+      Q1 = change_quartiles[1],
+      Q3 = change_quartiles[2],
+
+      # Conventional mean CI not applicable
+      CI_lower = NA_real_,
+      CI_upper = NA_real_,
+
+      P_raw = test_result$p.value
+    )
+  }
+
+  secondary_results_list[[paste(variable, phase, sep = "_")]] <-
+    result_row
+}
+
+# ==========================================
+# COMBINE RESULTS
+# ==========================================
+
+secondary_results <- do.call(
+  rbind,
+  secondary_results_list
+)
+
+# ==========================================
+# MULTIPLICITY CORRECTION
+# 21 tests -> Benjamini-Hochberg FDR
+# ==========================================
+
+secondary_results$P_FDR <- p.adjust(
+  secondary_results$P_raw,
+  method = "BH"
+)
+
+rownames(secondary_results) <- NULL
+
+# ==========================================
+# DISPLAY RESULTS
+# ==========================================
+
+secondary_results
+```
+
+```{r}
+# ==========================================
+# GLUCOSE / INSULIN SECONDARY OUTCOMES
+# ==========================================
+
+metabolic_vars <- c("Glucose", "Insulin")
+
+for (variable in metabolic_vars) {
+
+  N12_data[[paste0(variable, "_change_obs")]] <-
+    N12_data[[paste0(variable, ".V2")]] -
+    N12_data[[paste0(variable, ".V1")]]
+
+  N12_data[[paste0(variable, "_change_int")]] <-
+    N12_data[[paste0(variable, ".V3")]] -
+    N12_data[[paste0(variable, ".V2")]]
+
+  N12_data[[paste0(variable, "_change_difference")]] <-
+    N12_data[[paste0(variable, "_change_int")]] -
+    N12_data[[paste0(variable, "_change_obs")]]
+}
+
+# Check missingness
+metabolic_columns <- c(
+  "Glucose.V1", "Glucose.V2", "Glucose.V3",
+  "Insulin.V1", "Insulin.V2", "Insulin.V3"
+)
+
+colSums(is.na(N12_data[, metabolic_columns]))
+```
+
+```{r}
+# ==========================================
+# GLUCOSE / INSULIN: NORMALITY OF CHANGES
+# ==========================================
+
+metabolic_normality_list <- list()
+
+for (variable in metabolic_vars) {
+
+  for (phase in c("obs", "int", "difference")) {
+
+    x <- N12_data[[paste0(variable, "_change_", phase)]]
+
+    shapiro_result <- shapiro.test(x)
+
+    metabolic_normality_list[[paste(variable, phase, sep = "_")]] <-
+      data.frame(
+        Variable = variable,
+        Phase = phase,
+        N = length(x),
+        Shapiro_p = shapiro_result$p.value,
+        Normal = ifelse(shapiro_result$p.value >= 0.05, "Yes", "No")
+      )
+  }
+}
+
+metabolic_normality <- do.call(
+  rbind,
+  metabolic_normality_list
+)
+
+rownames(metabolic_normality) <- NULL
+
+metabolic_normality
+```
+```{r}
+par(mfrow = c(2, 3))
+
+for (variable in metabolic_vars) {
+
+  for (phase in c("obs", "int", "difference")) {
+
+    v <- paste0(variable, "_change_", phase)
+
+    qqnorm(
+      N12_data[[v]],
+      main = paste(variable, phase)
+    )
+
+    qqline(N12_data[[v]])
+  }
+}
+
+par(mfrow = c(1, 1))
+```
+```{r}
+# ==========================================
+# GLUCOSE / INSULIN: PHASE ANALYSES
+# ==========================================
+
+metabolic_test_map <- data.frame(
+  Variable = rep(c("Glucose", "Insulin"), each = 3),
+  Phase = rep(c("obs", "int", "difference"), times = 2),
+  Method = c(
+    "t-test", "t-test", "t-test",
+    "Wilcoxon", "Wilcoxon", "Wilcoxon"
+  )
+)
+
+metabolic_results_list <- list()
+
+for (i in 1:nrow(metabolic_test_map)) {
+
+  variable <- metabolic_test_map$Variable[i]
+  phase <- metabolic_test_map$Phase[i]
+  method <- metabolic_test_map$Method[i]
+
+  if (phase == "obs") {
+
+    x1 <- N12_data[[paste0(variable, ".V2")]]
+    x2 <- N12_data[[paste0(variable, ".V1")]]
+    change <- N12_data[[paste0(variable, "_change_obs")]]
+
+  } else if (phase == "int") {
+
+    x1 <- N12_data[[paste0(variable, ".V3")]]
+    x2 <- N12_data[[paste0(variable, ".V2")]]
+    change <- N12_data[[paste0(variable, "_change_int")]]
+
+  } else {
+
+    x1 <- N12_data[[paste0(variable, "_change_int")]]
+    x2 <- N12_data[[paste0(variable, "_change_obs")]]
+    change <- N12_data[[paste0(variable, "_change_difference")]]
+  }
+
+  keep <- complete.cases(x1, x2)
+  x1 <- x1[keep]
+  x2 <- x2[keep]
+  change <- change[keep]
+
+  if (method == "t-test") {
+
+    test_result <- t.test(
+      x1,
+      x2,
+      paired = TRUE,
+      alternative = "two.sided"
+    )
+
+    result_row <- data.frame(
+      Variable = variable,
+      Phase = phase,
+      N = length(x1),
+      Method = "Paired t-test",
+      Estimate = mean(change),
+      Spread = sd(change),
+      CI_lower = test_result$conf.int[1],
+      CI_upper = test_result$conf.int[2],
+      P_raw = test_result$p.value
+    )
+
+  } else {
+
+    test_result <- wilcox.test(
+      x1,
+      x2,
+      paired = TRUE,
+      exact = FALSE
+    )
+
+    result_row <- data.frame(
+      Variable = variable,
+      Phase = phase,
+      N = length(x1),
+      Method = "Paired Wilcoxon",
+      Estimate = median(change),
+      Spread = IQR(change),
+      CI_lower = NA,
+      CI_upper = NA,
+      P_raw = test_result$p.value
+    )
+  }
+
+  metabolic_results_list[[paste(variable, phase, sep = "_")]] <-
+    result_row
+}
+
+metabolic_results <- do.call(
+  rbind,
+  metabolic_results_list
+)
+
+# Exactly 6 tests: protocol does not explicitly specify the
+# multiplicity procedure for a family of exactly six tests.
+# Holm is used conservatively here.
+metabolic_results$P_Holm <- p.adjust(
+  metabolic_results$P_raw,
+  method = "holm"
+)
+
+rownames(metabolic_results) <- NULL
+
+metabolic_results
+```
+
+### Glucose and Insulin Analysis
+
+Fasting glucose and insulin were evaluated as secondary metabolic outcomes. Observation-period change was defined as V2 − V1, intervention-period change as V3 − V2, and the difference between phase-specific changes as intervention change minus observation change.
+
+Glucose change distributions were approximately normal and were analyzed using paired t-tests. Insulin change distributions demonstrated substantial non-normality and were analyzed using paired Wilcoxon signed-rank tests. Holm correction was applied across the six metabolic-outcome comparisons.
+
+Fasting glucose did not significantly change during the observation period (mean change = +0.3), intervention period (mean change = −0.4), or between study phases (mean difference in phase-specific changes = −0.7); all Holm-adjusted p-values were 1.00.
+
+Fasting insulin also did not significantly change during observation (median change = −5.0; Holm-adjusted p = 0.869), intervention (median change = +2.0; Holm-adjusted p = 1.00), or between study phases (median difference in phase-specific changes = +9.5; Holm-adjusted p = 0.869).
+
+Thus, no statistically significant phase-specific changes in fasting glucose or insulin were identified.
+
+```{r}
+# ==========================================
+# PLASMA C15:0 SECONDARY OUTCOME
+# ==========================================
+
+N12_data$C15_change_obs <-
+  N12_data$V2_C15 - N12_data$V1_C15
+
+N12_data$C15_change_int <-
+  N12_data$V3_C15 - N12_data$V2_C15
+
+N12_data$C15_change_difference <-
+  N12_data$C15_change_int - N12_data$C15_change_obs
+
+
+# Check missingness
+colSums(
+  is.na(
+    N12_data[, c(
+      "V1_C15",
+      "V2_C15",
+      "V3_C15"
+    )]
+  )
+)
+
+
+# Quick inspection
+N12_data %>%
+  select(
+    Study.ID,
+    V1_C15,
+    V2_C15,
+    V3_C15,
+    C15_change_obs,
+    C15_change_int,
+    C15_change_difference
+  )
+```
+
+```{r}
+par(mfrow = c(1, 3))
+
+qqnorm(
+  N12_data$C15_change_obs,
+  main = "C15 observation"
+)
+qqline(N12_data$C15_change_obs)
+
+qqnorm(
+  N12_data$C15_change_int,
+  main = "C15 intervention"
+)
+qqline(N12_data$C15_change_int)
+
+qqnorm(
+  N12_data$C15_change_difference,
+  main = "C15 phase difference"
+)
+qqline(N12_data$C15_change_difference)
+
+par(mfrow = c(1, 1))
+```
+```{r}
+# ==========================================
+# C15:0 PHASE ANALYSIS
+# ==========================================
+
+c15_obs_test <- t.test(
+  N12_data$V2_C15,
+  N12_data$V1_C15,
+  paired = TRUE,
+  alternative = "two.sided"
+)
+
+c15_int_test <- t.test(
+  N12_data$V3_C15,
+  N12_data$V2_C15,
+  paired = TRUE,
+  alternative = "two.sided"
+)
+
+c15_diff_test <- t.test(
+  N12_data$C15_change_int,
+  N12_data$C15_change_obs,
+  paired = TRUE,
+  alternative = "two.sided"
+)
+
+c15_results <- data.frame(
+  Phase = c(
+    "Observation",
+    "Intervention",
+    "Difference between phase changes"
+  ),
+  N = 20,
+  Mean_change = c(
+    mean(N12_data$C15_change_obs),
+    mean(N12_data$C15_change_int),
+    mean(N12_data$C15_change_difference)
+  ),
+  SD_change = c(
+    sd(N12_data$C15_change_obs),
+    sd(N12_data$C15_change_int),
+    sd(N12_data$C15_change_difference)
+  ),
+  CI_lower = c(
+    c15_obs_test$conf.int[1],
+    c15_int_test$conf.int[1],
+    c15_diff_test$conf.int[1]
+  ),
+  CI_upper = c(
+    c15_obs_test$conf.int[2],
+    c15_int_test$conf.int[2],
+    c15_diff_test$conf.int[2]
+  ),
+  P_raw = c(
+    c15_obs_test$p.value,
+    c15_int_test$p.value,
+    c15_diff_test$p.value
+  )
+)
+
+# Three tests -> Holm correction
+c15_results$P_Holm <- p.adjust(
+  c15_results$P_raw,
+  method = "holm"
+)
+
+c15_results
+```
+
+### Plasma C15:0 Analysis
+
+Plasma C15:0 was evaluated as a prespecified plasma fatty-acid secondary outcome. Observation-period change was defined as V2 − V1, intervention-period change as V3 − V2, and the difference between phase-specific changes as intervention change minus observation change. All three change distributions were approximately normal, so paired t-tests were used. Holm correction was applied across the three comparisons.
+
+C15:0 did not significantly change during the observation period (mean change = −0.441 mcg/mL; 95% CI −0.974 to 0.092; Holm-adjusted p = 0.100). During the intervention period, C15:0 increased by a mean of 1.519 mcg/mL (95% CI 0.940 to 2.098; Holm-adjusted p < 0.001). The intervention-period increase was significantly greater than the observation-period change, with a mean difference in phase-specific changes of 1.960 mcg/mL (95% CI 1.101 to 2.819; Holm-adjusted p < 0.001).
+
+These findings demonstrate a marked intervention-associated increase in plasma C15:0, consistent with increased exposure to dairy fat during the intervention period.
+
+### SCAT and VAT
+
+Subcutaneous adipose tissue (SCAT) and visceral adipose tissue (VAT) were listed as secondary outcomes in the original protocol. However, SCAT and VAT measurements were not available in the study dataset and therefore could not be analyzed.
+
+# Supportive and Updated Statistical Analysis Plan Analyses
+The analyses above reconstruct the primary and secondary analyses specified in the original protocol. The mixed-effects analyses below are presented separately to (1) evaluate the MRI-PDFF trajectory using the repeated-measures model structure described in the original protocol and (2) reproduce the later analysis framework used in the updated analysis plan and manuscript. These analyses are treated as supportive/sensitivity analyses and do not replace the original-protocol paired analyses.
+
+## Supportive Repeated-Measures MRI-PDFF Analysis
+```{r}
+# ==========================================
+# SUPPORTIVE REPEATED-MEASURES LMM
+# Raw MRI-PDFF at V1, V2, V3
+# ==========================================
+
+pdff_visit_long <- N12_data %>%
+  select(
+    Study.ID,
+    PDFF.V1,
+    PDFF.V2,
+    PDFF.V3
+  ) %>%
+  pivot_longer(
+    cols = c(PDFF.V1, PDFF.V2, PDFF.V3),
+    names_to = "visit",
+    values_to = "PDFF"
+  ) %>%
+  mutate(
+    visit = factor(
+      visit,
+      levels = c(
+        "PDFF.V1",
+        "PDFF.V2",
+        "PDFF.V3"
+      ),
+      labels = c(
+        "Baseline",
+        "Week12",
+        "Week24"
+      )
+    )
+  )
+
+pdff_visit_long
+```
+
+```{r}
+# ==========================================
+# RAW-VISIT LMM
+# ==========================================
+
+pdff_visit_lmm <- lmer(
+  PDFF ~ 0 + visit + (1 | Study.ID),
+  data = pdff_visit_long,
+  REML = FALSE
+)
+
+summary(pdff_visit_lmm)
+```
+```{r}
+# ==========================================
+# RAW-VISIT LMM CONTRASTS
+# ==========================================
+
+pdff_emmeans <- emmeans(
+  pdff_visit_lmm,
+  ~ visit
+)
+
+pdff_visit_contrasts <- contrast(
+  pdff_emmeans,
+  method = list(
+
+    "Observation: Week 12 - Baseline" =
+      c(-1, 1, 0),
+
+    "Intervention: Week 24 - Week 12" =
+      c(0, -1, 1),
+
+    "Intervention change - Observation change" =
+      c(1, -2, 1)
+  ),
+  adjust = "none"
+)
+
+pdff_visit_lmm_results <- as.data.frame(
+  summary(
+    pdff_visit_contrasts,
+    infer = c(TRUE, TRUE),
+    adjust = "none"
+  )
+)
+
+# Original-protocol multiplicity correction
+pdff_visit_lmm_results$P_Holm <- p.adjust(
+  pdff_visit_lmm_results$p.value,
+  method = "holm"
+)
+
+pdff_visit_lmm_results
+```
+
+```{r}
+# ==========================================
+# UPDATED-PLAN CHANGE-SCORE DATASET
+# ==========================================
+
+pdff_delta_long <- bind_rows(
+
+  N12_data %>%
+    transmute(
+      Study.ID,
+      condition = "Observation",
+      delta_PDFF_absolute = change_obs,
+      delta_PDFF_relative = relative_change_obs,
+      baseline_PDFF = PDFF.V1
+    ),
+
+  N12_data %>%
+    transmute(
+      Study.ID,
+      condition = "Intervention",
+      delta_PDFF_absolute = change_int,
+      delta_PDFF_relative = relative_change_int,
+      baseline_PDFF = PDFF.V1
+    )
+) %>%
+  mutate(
+    condition = factor(
+      condition,
+      levels = c(
+        "Observation",
+        "Intervention"
+      )
+    )
+  )
+
+pdff_delta_long
+```
+
+
+## Updated Statistical Analysis Plan: MRI-PDFF Mixed-Effects Models
+
+```{r}
+dim(pdff_delta_long)
+
+table(pdff_delta_long$condition)
+
+table(pdff_delta_long$Study.ID)
+```
+
+
+```{r}
+# ==========================================
+# ABSOLUTE PDFF CHANGE
+# LMM 1: PHASE ONLY
+# ==========================================
+
+pdff_abs_lmm_phase <- lmer(
+  delta_PDFF_absolute ~
+    condition +
+    (1 | Study.ID),
+  data = pdff_delta_long,
+  REML = FALSE
+)
+
+summary(pdff_abs_lmm_phase)
+```
+```{r}
+confint(
+  pdff_abs_lmm_phase,
+  parm = "conditionIntervention",
+  method = "Wald"
+)
+```
+
+```{r}
+# ==========================================
+# ABSOLUTE PDFF CHANGE
+# LMM 2: BASELINE-PDFF ADJUSTED
+# ==========================================
+
+pdff_abs_lmm_baseline <- lmer(
+  delta_PDFF_absolute ~
+    condition +
+    baseline_PDFF +
+    (1 | Study.ID),
+  data = pdff_delta_long,
+  REML = FALSE
+)
+
+summary(pdff_abs_lmm_baseline)
+```
+
+```{r}
+confint(
+  pdff_abs_lmm_baseline,
+  parm = c(
+    "conditionIntervention",
+    "baseline_PDFF"
+  ),
+  method = "Wald"
+)
+```
+
+```{r}
+# ==========================================
+# RELATIVE PDFF CHANGE
+# LMM 1: PHASE ONLY
+# ==========================================
+
+pdff_rel_lmm_phase <- lmer(
+  delta_PDFF_relative ~
+    condition +
+    (1 | Study.ID),
+  data = pdff_delta_long,
+  REML = FALSE
+)
+
+summary(pdff_rel_lmm_phase)
+```
+```{r}
+confint(
+  pdff_rel_lmm_phase,
+  parm = "conditionIntervention",
+  method = "Wald"
+)
+```
+
+```{r}
+# ==========================================
+# RELATIVE PDFF CHANGE
+# LMM 2: BASELINE-PDFF ADJUSTED
+# ==========================================
+
+pdff_rel_lmm_baseline <- lmer(
+  delta_PDFF_relative ~
+    condition +
+    baseline_PDFF +
+    (1 | Study.ID),
+  data = pdff_delta_long,
+  REML = FALSE
+)
+
+summary(pdff_rel_lmm_baseline)
+```
+```{r}
+confint(
+  pdff_rel_lmm_baseline,
+  parm = c(
+    "conditionIntervention",
+    "baseline_PDFF"
+  ),
+  method = "Wald"
+)
+```
+
+```{r}
+# ==========================================
+# EXTRACT PRIMARY LMM RESULTS
+# ==========================================
+
+extract_condition_effect <- function(
+  model,
+  analysis_name,
+  multiplier = 1
+) {
+
+  model_summary <- coef(summary(model))
+
+  ci <- confint(
+    model,
+    parm = "conditionIntervention",
+    method = "Wald"
+  )
+
+  data.frame(
+    Analysis = analysis_name,
+
+    Estimate =
+      model_summary[
+        "conditionIntervention",
+        "Estimate"
+      ] * multiplier,
+
+    CI_Lower =
+      ci[1] * multiplier,
+
+    CI_Upper =
+      ci[2] * multiplier,
+
+    P_Value =
+      model_summary[
+        "conditionIntervention",
+        "Pr(>|t|)"
+      ]
+  )
+}
+```
+
+```{r}
+primary_lmm_results <- bind_rows(
+
+  extract_condition_effect(
+    pdff_abs_lmm_phase,
+    "Absolute change: phase-only LMM"
+  ),
+
+  extract_condition_effect(
+    pdff_abs_lmm_baseline,
+    "Absolute change: baseline-PDFF adjusted LMM"
+  ),
+
+  extract_condition_effect(
+    pdff_rel_lmm_phase,
+    "Relative change: phase-only LMM",
+    multiplier = 100
+  ),
+
+  extract_condition_effect(
+    pdff_rel_lmm_baseline,
+    "Relative change: baseline-PDFF adjusted LMM",
+    multiplier = 100
+  )
+)
+
+primary_lmm_results
+```
+
+
+```{r}
+# ==========================================
+# PRIMARY MRI-PDFF RECONCILIATION TABLE
+# Absolute change
+# ==========================================
+
+# Locate the phase-difference contrast from raw-visit LMM
+raw_lmm_phase <- pdff_visit_lmm_results %>%
+  filter(
+    contrast ==
+      "Intervention change - Observation change"
+  )
+
+# Extract updated-plan LMM coefficients
+abs_phase_summary <- coef(summary(pdff_abs_lmm_phase))
+abs_baseline_summary <- coef(summary(pdff_abs_lmm_baseline))
+
+abs_phase_ci <- confint(
+  pdff_abs_lmm_phase,
+  parm = "conditionIntervention",
+  method = "Wald"
+)
+
+abs_baseline_ci <- confint(
+  pdff_abs_lmm_baseline,
+  parm = "conditionIntervention",
+  method = "Wald"
+)
+
+primary_reconciliation_full <- data.frame(
+
+  Analysis = c(
+    "Original protocol: paired t-test",
+    "Supportive: raw-visit repeated-measures LMM",
+    "Updated plan: phase-only change-score LMM",
+    "Updated plan: change-score LMM + baseline PDFF"
+  ),
+
+  Estimate = c(
+    unname(t_phase$estimate),
+    raw_lmm_phase$estimate,
+    abs_phase_summary[
+      "conditionIntervention",
+      "Estimate"
+    ],
+    abs_baseline_summary[
+      "conditionIntervention",
+      "Estimate"
+    ]
+  ),
+
+  CI_Lower = c(
+    t_phase$conf.int[1],
+    raw_lmm_phase$lower.CL,
+    abs_phase_ci[1],
+    abs_baseline_ci[1]
+  ),
+
+  CI_Upper = c(
+    t_phase$conf.int[2],
+    raw_lmm_phase$upper.CL,
+    abs_phase_ci[2],
+    abs_baseline_ci[2]
+  ),
+
+  P_Value = c(
+    t_phase$p.value,
+    raw_lmm_phase$p.value,
+    abs_phase_summary[
+      "conditionIntervention",
+      "Pr(>|t|)"
+    ],
+    abs_baseline_summary[
+      "conditionIntervention",
+      "Pr(>|t|)"
+    ]
+  )
+)
+
+primary_reconciliation_full
+```
+
+```{r}
+# ==========================================
+# FORMATTED PRIMARY RECONCILIATION TABLE
+# ==========================================
+
+primary_reconciliation_manuscript <-
+  primary_reconciliation_full %>%
+  mutate(
+
+    `Effect estimate (95% CI), percentage points` =
+      sprintf(
+        "%.2f (%.2f to %.2f)",
+        Estimate,
+        CI_Lower,
+        CI_Upper
+      ),
+
+    `P value` = ifelse(
+      P_Value < 0.001,
+      format(
+        P_Value,
+        scientific = TRUE,
+        digits = 3
+      ),
+      sprintf("%.3f", P_Value)
+    )
+  ) %>%
+  select(
+    Analysis,
+    `Effect estimate (95% CI), percentage points`,
+    `P value`
+  )
+
+primary_reconciliation_manuscript
+```
+
+
+```{r}
+# ==========================================
+# PRIMARY MRI-PDFF RECONCILIATION TABLE
+# Relative change
+# ==========================================
+
+rel_phase_summary <- coef(summary(pdff_rel_lmm_phase))
+rel_baseline_summary <- coef(summary(pdff_rel_lmm_baseline))
+
+rel_phase_ci <- confint(
+  pdff_rel_lmm_phase,
+  parm = "conditionIntervention",
+  method = "Wald"
+)
+
+rel_baseline_ci <- confint(
+  pdff_rel_lmm_baseline,
+  parm = "conditionIntervention",
+  method = "Wald"
+)
+
+relative_reconciliation_full <- data.frame(
+
+  Analysis = c(
+    "Paired t-test",
+    "Updated plan: phase-only change-score LMM",
+    "Updated plan: change-score LMM + baseline PDFF"
+  ),
+
+  Estimate_Percent = c(
+    unname(t_rel_phase$estimate) * 100,
+    rel_phase_summary[
+      "conditionIntervention",
+      "Estimate"
+    ] * 100,
+    rel_baseline_summary[
+      "conditionIntervention",
+      "Estimate"
+    ] * 100
+  ),
+
+  CI_Lower_Percent = c(
+    t_rel_phase$conf.int[1] * 100,
+    rel_phase_ci[1] * 100,
+    rel_baseline_ci[1] * 100
+  ),
+
+  CI_Upper_Percent = c(
+    t_rel_phase$conf.int[2] * 100,
+    rel_phase_ci[2] * 100,
+    rel_baseline_ci[2] * 100
+  ),
+
+  P_Value = c(
+    t_rel_phase$p.value,
+    rel_phase_summary[
+      "conditionIntervention",
+      "Pr(>|t|)"
+    ],
+    rel_baseline_summary[
+      "conditionIntervention",
+      "Pr(>|t|)"
+    ]
+  )
+)
+
+relative_reconciliation_full
+```
+
+```{r}
+relative_reconciliation_manuscript <-
+  relative_reconciliation_full %>%
+  mutate(
+
+    `Effect estimate (95% CI)` =
+      sprintf(
+        "%.1f%% (%.1f%% to %.1f%%)",
+        Estimate_Percent,
+        CI_Lower_Percent,
+        CI_Upper_Percent
+      ),
+
+    `P value` = ifelse(
+      P_Value < 0.001,
+      format(
+        P_Value,
+        scientific = TRUE,
+        digits = 3
+      ),
+      sprintf("%.3f", P_Value)
+    )
+  ) %>%
+  select(
+    Analysis,
+    `Effect estimate (95% CI)`,
+    `P value`
+  )
+
+relative_reconciliation_manuscript
+```
+
+```{r}
+# ==========================================
+# MODEL SINGULARITY CHECKS
+# ==========================================
+
+lme4::isSingular(
+  pdff_visit_lmm,
+  tol = 1e-4
+)
+
+lme4::isSingular(
+  pdff_abs_lmm_phase,
+  tol = 1e-4
+)
+
+lme4::isSingular(
+  pdff_abs_lmm_baseline,
+  tol = 1e-4
+)
+
+lme4::isSingular(
+  pdff_rel_lmm_phase,
+  tol = 1e-4
+)
+
+lme4::isSingular(
+  pdff_rel_lmm_baseline,
+  tol = 1e-4
+)
+```
+```{r}
+# ==========================================
+# ABSOLUTE-CHANGE LMM DIAGNOSTICS
+# ==========================================
+
+par(mfrow = c(1, 2))
+
+plot(
+  fitted(pdff_abs_lmm_baseline),
+  resid(pdff_abs_lmm_baseline),
+  xlab = "Fitted values",
+  ylab = "Residuals",
+  main = "Absolute change: residuals vs fitted"
+)
+
+abline(h = 0)
+
+qqnorm(
+  resid(pdff_abs_lmm_baseline),
+  main = "Absolute change: residual Q-Q"
+)
+
+qqline(
+  resid(pdff_abs_lmm_baseline)
+)
+
+par(mfrow = c(1, 1))
+```
+
+```{r}
+# ==========================================
+# INVESTIGATE SINGULAR CHANGE-SCORE LMMs
+# ==========================================
+
+# Random-effect variances
+VarCorr(pdff_abs_lmm_phase)
+VarCorr(pdff_abs_lmm_baseline)
+
+VarCorr(pdff_rel_lmm_phase)
+VarCorr(pdff_rel_lmm_baseline)
+```
+
+```{r}
+# ==========================================
+# CORRELATION BETWEEN PHASE-SPECIFIC CHANGES
+# ==========================================
+
+cor(
+  N12_data$change_obs,
+  N12_data$change_int
+)
+
+cor(
+  N12_data$relative_change_obs,
+  N12_data$relative_change_int
+)
+```
+
+```{r}
+# Absolute change covariance
+cov(
+  N12_data$change_obs,
+  N12_data$change_int
+)
+
+# Relative change covariance
+cov(
+  N12_data$relative_change_obs,
+  N12_data$relative_change_int
+)
+```
+
+```{r}
+# ==========================================
+# RAW-VISIT LMM DIAGNOSTICS
+# ==========================================
+
+par(mfrow = c(1, 2))
+
+# Residuals vs fitted
+plot(
+  fitted(pdff_visit_lmm),
+  resid(pdff_visit_lmm),
+  xlab = "Fitted values",
+  ylab = "Residuals",
+  main = "Raw-visit LMM: Residuals vs fitted"
+)
+
+abline(h = 0)
+
+# Q-Q plot
+qqnorm(
+  resid(pdff_visit_lmm),
+  main = "Raw-visit LMM: Residual Q-Q"
+)
+
+qqline(
+  resid(pdff_visit_lmm)
+)
+
+par(mfrow = c(1, 1))
+```
+
+### Primary mixed-model diagnostics
+
+The supportive repeated-measures model of MRI-PDFF across baseline,
+week 12, and week 24 was non-singular. Visual inspection of residuals
+versus fitted values did not demonstrate substantial heteroscedasticity
+or systematic model misspecification. The residual Q-Q plot was
+approximately linear, with modest deviation in the extreme tails.
+
+In contrast, the change-score mixed-effects models specified in the
+updated analysis plan produced singular fits, with participant-level
+random-intercept variance estimated at approximately zero. These models
+were retained to reproduce the updated analysis framework but were not
+used as the principal basis for inference.
+
+## Updated Statistical Analysis Plan: Secondary Outcomes
+
+```{r}
+# ==========================================
+# UPDATED-PLAN SECONDARY LMMs
+# Outcomes to reproduce
+# ==========================================
+
+secondary_vars <- c(
+  "ALT",
+  "AST",
+  "GGT",
+  "CHOL",
+  "LDL",
+  "HDL",
+  "TG"
+)
+```
+
+delta ~ condition + baseline + (1 | Study.ID)
+
+```{r}
+# ==========================================
+# FUNCTION FOR UPDATED-PLAN SECONDARY LMMs
+# ==========================================
+
+run_secondary_lmm <- function(var, data = N12_data) {
+
+  v1 <- paste0(var, ".V1")
+  v2 <- paste0(var, ".V2")
+  v3 <- paste0(var, ".V3")
+
+  # Create two change-score rows per participant
+  long_data <- bind_rows(
+
+    data.frame(
+      Study.ID = data$Study.ID,
+      condition = "Observation",
+      delta = data[[v2]] - data[[v1]],
+      baseline = data[[v1]]
+    ),
+
+    data.frame(
+      Study.ID = data$Study.ID,
+      condition = "Intervention",
+      delta = data[[v3]] - data[[v2]],
+      baseline = data[[v1]]
+    )
+  )
+
+  long_data$condition <- factor(
+    long_data$condition,
+    levels = c("Observation", "Intervention")
+  )
+
+  # Fit updated-plan model
+  model <- lmer(
+    delta ~ condition + baseline + (1 | Study.ID),
+    data = long_data,
+    REML = FALSE
+  )
+
+  # Fixed-effect output
+  model_summary <- coef(summary(model))
+
+  # Wald CI for phase effect
+  phase_ci <- confint(
+    model,
+    parm = "conditionIntervention",
+    method = "Wald"
+  )
+
+  # Random-intercept variance
+  vc <- as.data.frame(VarCorr(model))
+
+  random_intercept_variance <-
+    vc$vcov[
+      vc$grp == "Study.ID" &
+      vc$var1 == "(Intercept)"
+    ]
+
+  # Return model + summary row
+  list(
+    model = model,
+    data = long_data,
+
+    result = data.frame(
+      Outcome = var,
+
+      Estimate =
+        model_summary[
+          "conditionIntervention",
+          "Estimate"
+        ],
+
+      SE =
+        model_summary[
+          "conditionIntervention",
+          "Std. Error"
+        ],
+
+      df =
+        model_summary[
+          "conditionIntervention",
+          "df"
+        ],
+
+      CI_Lower = phase_ci[1],
+
+      CI_Upper = phase_ci[2],
+
+      P_Value =
+        model_summary[
+          "conditionIntervention",
+          "Pr(>|t|)"
+        ],
+
+      Random_Intercept_Variance =
+        random_intercept_variance,
+
+      Singular =
+        isSingular(
+          model,
+          tol = 1e-4
+        )
+    )
+  )
+}
+```
+
+```{r}
+# ==========================================
+# RUN ALL SECONDARY LMMs
+# ==========================================
+
+secondary_lmm_objects <- lapply(
+  secondary_vars,
+  run_secondary_lmm
+)
+
+names(secondary_lmm_objects) <- secondary_vars
+```
+
+
+```{r}
+# ==========================================
+# SECONDARY LMM RESULTS TABLE
+# ==========================================
+
+secondary_lmm_results <- bind_rows(
+  lapply(
+    secondary_lmm_objects,
+    function(x) x$result
+  )
+)
+
+secondary_lmm_results
+```
+
+### Updated-plan secondary clinical mixed models
+
+The secondary clinical mixed-effects models specified in the updated
+analysis plan were reproduced using phase-specific change as the
+dependent variable, study phase and the outcome-specific baseline value
+as fixed effects, and participant as a random intercept.
+
+All seven models (ALT, AST, GGT, total cholesterol, LDL, HDL, and
+triglycerides) produced singular fits, with participant-level
+random-intercept variance estimated at zero. The estimated phase effects
+reproduced the previously reported updated-analysis results. These models
+are retained as a transparent reproduction of the updated analysis plan;
+the original-protocol paired analyses are reported separately.
+
+### Metabolic Outcomes: Glucose, Insulin, HOMA-IR, and C15:0
+
+```{r}
+# ==========================================
+# UPDATED-PLAN GLUCOSE AND INSULIN LMMs
+# ==========================================
+
+metabolic_vars <- c(
+  "Glucose",
+  "Insulin"
+)
+
+metabolic_lmm_objects <- lapply(
+  metabolic_vars,
+  run_secondary_lmm
+)
+
+names(metabolic_lmm_objects) <- metabolic_vars
+
+metabolic_lmm_results <- bind_rows(
+  lapply(
+    metabolic_lmm_objects,
+    function(x) x$result
+  )
+)
+
+metabolic_lmm_results
+```
+
+```{r}
+# ==========================================
+# UPDATED STATISTICAL ANALYSIS PLAN: SECONDARY OUTCOME
+# HOMA-IR
+# ==========================================
+
+N12_data <- N12_data %>%
+  mutate(
+    HOMAIR.V1 = (Glucose.V1 * Insulin.V1) / 405,
+    HOMAIR.V2 = (Glucose.V2 * Insulin.V2) / 405,
+    HOMAIR.V3 = (Glucose.V3 * Insulin.V3) / 405
+  )
+```
+
+```{r}
+summary(
+  N12_data %>%
+    select(
+      HOMAIR.V1,
+      HOMAIR.V2,
+      HOMAIR.V3
+    )
+)
+```
+
+```{r}
+N12_data <- N12_data %>%
+  mutate(
+    HOMAIR_change_obs = HOMAIR.V2 - HOMAIR.V1,
+    HOMAIR_change_int = HOMAIR.V3 - HOMAIR.V2,
+    HOMAIR_change_difference =
+      HOMAIR_change_int - HOMAIR_change_obs
+  )
+```
+
+```{r}
+# ==========================================
+# HOMA-IR DISTRIBUTIONAL CHECKS
+# ==========================================
+
+par(mfrow = c(1, 3))
+
+qqnorm(
+  N12_data$HOMAIR_change_obs,
+  main = "HOMA-IR: Observation change"
+)
+qqline(N12_data$HOMAIR_change_obs)
+
+qqnorm(
+  N12_data$HOMAIR_change_int,
+  main = "HOMA-IR: Intervention change"
+)
+qqline(N12_data$HOMAIR_change_int)
+
+qqnorm(
+  N12_data$HOMAIR_change_difference,
+  main = "HOMA-IR: Phase difference"
+)
+qqline(N12_data$HOMAIR_change_difference)
+
+par(mfrow = c(1, 1))
+
+shapiro.test(N12_data$HOMAIR_change_obs)
+shapiro.test(N12_data$HOMAIR_change_int)
+shapiro.test(N12_data$HOMAIR_change_difference)
+```
+
+```{r}
+# ==========================================
+# HOMA-IR: LOG TRANSFORMATION
+# Updated statistical analysis plan secondary analysis
+# ==========================================
+
+N12_data <- N12_data %>%
+  mutate(
+    logHOMAIR.V1 = log(HOMAIR.V1),
+    logHOMAIR.V2 = log(HOMAIR.V2),
+    logHOMAIR.V3 = log(HOMAIR.V3),
+
+    logHOMAIR_change_obs =
+      logHOMAIR.V2 - logHOMAIR.V1,
+
+    logHOMAIR_change_int =
+      logHOMAIR.V3 - logHOMAIR.V2,
+
+    logHOMAIR_change_difference =
+      logHOMAIR_change_int -
+      logHOMAIR_change_obs
+  )
+```
+
+```{r}
+# ==========================================
+# LOG HOMA-IR DISTRIBUTIONAL CHECKS
+# ==========================================
+
+par(mfrow = c(1, 3))
+
+qqnorm(
+  N12_data$logHOMAIR_change_obs,
+  main = "log HOMA-IR: Observation change"
+)
+qqline(N12_data$logHOMAIR_change_obs)
+
+qqnorm(
+  N12_data$logHOMAIR_change_int,
+  main = "log HOMA-IR: Intervention change"
+)
+qqline(N12_data$logHOMAIR_change_int)
+
+qqnorm(
+  N12_data$logHOMAIR_change_difference,
+  main = "log HOMA-IR: Phase difference"
+)
+qqline(N12_data$logHOMAIR_change_difference)
+
+par(mfrow = c(1, 1))
+
+shapiro.test(
+  N12_data$logHOMAIR_change_obs
+)
+
+shapiro.test(
+  N12_data$logHOMAIR_change_int
+)
+
+shapiro.test(
+  N12_data$logHOMAIR_change_difference
+)
+```
+
+```{r}
+# ==========================================
+# UPDATED STATISTICAL ANALYSIS PLAN: HOMA-IR LMM
+# Log-transformed due to skewed distribution
+# ==========================================
+
+homa_delta_long <- bind_rows(
+
+  N12_data %>%
+    transmute(
+      Study.ID,
+      condition = "Observation",
+      delta_log_HOMAIR = logHOMAIR_change_obs,
+      baseline_log_HOMAIR = logHOMAIR.V1
+    ),
+
+  N12_data %>%
+    transmute(
+      Study.ID,
+      condition = "Intervention",
+      delta_log_HOMAIR = logHOMAIR_change_int,
+      baseline_log_HOMAIR = logHOMAIR.V1
+    )
+) %>%
+  mutate(
+    condition = factor(
+      condition,
+      levels = c("Observation", "Intervention")
+    )
+  )
+```
+
+```{r}
+# ==========================================
+# HOMA-IR CHANGE-SCORE LMM
+# ==========================================
+
+homa_lmm <- lmer(
+  delta_log_HOMAIR ~
+    condition +
+    baseline_log_HOMAIR +
+    (1 | Study.ID),
+  data = homa_delta_long,
+  REML = FALSE
+)
+
+summary(homa_lmm)
+
+VarCorr(homa_lmm)
+
+isSingular(
+  homa_lmm,
+  tol = 1e-4
+)
+```
+
+
+```{r}
+# ==========================================
+# HOMA-IR PHASE EFFECT
+# ==========================================
+
+homa_summary <- coef(summary(homa_lmm))
+
+homa_ci <- confint(
+  homa_lmm,
+  parm = "conditionIntervention",
+  method = "Wald"
+)
+
+homa_beta <- homa_summary[
+  "conditionIntervention",
+  "Estimate"
+]
+
+homa_p <- homa_summary[
+  "conditionIntervention",
+  "Pr(>|t|)"
+]
+
+homa_beta
+homa_ci
+homa_p
+```
+
+```{r}
+# ==========================================
+# BACK-TRANSFORM HOMA-IR EFFECT
+# Ratio of phase-specific fold changes
+# ==========================================
+
+homa_ratio <- exp(homa_beta)
+
+homa_ratio_ci <- exp(homa_ci)
+
+homa_percent_effect <-
+  (homa_ratio - 1) * 100
+
+homa_percent_ci <-
+  (homa_ratio_ci - 1) * 100
+
+data.frame(
+  Ratio_of_Fold_Changes = homa_ratio,
+  CI_Lower = homa_ratio_ci[1],
+  CI_Upper = homa_ratio_ci[2],
+  Percent_Difference = homa_percent_effect,
+  Percent_CI_Lower = homa_percent_ci[1],
+  Percent_CI_Upper = homa_percent_ci[2],
+  P_Value = homa_p,
+  Singular = isSingular(homa_lmm, tol = 1e-4)
+)
+```
+
+### HOMA-IR
+
+HOMA-IR was calculated from fasting glucose and insulin. Because the
+phase-specific HOMA-IR changes were strongly non-normal, HOMA-IR was
+log-transformed before analysis. The transformed change distributions
+were approximately normal.
+
+In the updated-plan mixed-effects model, the proportional change in
+HOMA-IR did not differ significantly between the intervention and
+observation phases (ratio of fold changes 1.16, 95% CI 0.86 to 1.56;
+P = 0.338). The model produced a singular fit, with participant-level
+random-intercept variance estimated at zero.
+
+
+```{r}
+# ==========================================
+# UPDATED-PLAN SECONDARY OUTCOME
+# Plasma C15:0 change-score LMM
+# ==========================================
+
+c15_delta_long <- bind_rows(
+
+  N12_data %>%
+    transmute(
+      Study.ID,
+      condition = "Observation",
+      delta_C15 = V2_C15 - V1_C15,
+      baseline_C15 = V1_C15
+    ),
+
+  N12_data %>%
+    transmute(
+      Study.ID,
+      condition = "Intervention",
+      delta_C15 = V3_C15 - V2_C15,
+      baseline_C15 = V1_C15
+    )
+) %>%
+  mutate(
+    condition = factor(
+      condition,
+      levels = c("Observation", "Intervention")
+    )
+  )
+```
+
+```{r}
+# ==========================================
+# C15:0 LMM
+# ==========================================
+
+c15_lmm <- lmer(
+  delta_C15 ~
+    condition +
+    baseline_C15 +
+    (1 | Study.ID),
+  data = c15_delta_long,
+  REML = FALSE
+)
+
+summary(c15_lmm)
+
+VarCorr(c15_lmm)
+
+isSingular(
+  c15_lmm,
+  tol = 1e-4
+)
+
+confint(
+  c15_lmm,
+  parm = "conditionIntervention",
+  method = "Wald"
+)
+```
+
+```{r}
+# ==========================================
+# UPDATED-PLAN SECONDARY OUTCOME SUMMARY
+# ==========================================
+
+updated_secondary_summary <- bind_rows(
+
+  secondary_lmm_results %>%
+    select(
+      Outcome,
+      Estimate,
+      CI_Lower,
+      CI_Upper,
+      P_Value,
+      Singular
+    ),
+
+  metabolic_lmm_results %>%
+    select(
+      Outcome,
+      Estimate,
+      CI_Lower,
+      CI_Upper,
+      P_Value,
+      Singular
+    ),
+
+  data.frame(
+    Outcome = "C15:0",
+    Estimate = fixef(c15_lmm)["conditionIntervention"],
+    CI_Lower = confint(
+      c15_lmm,
+      parm = "conditionIntervention",
+      method = "Wald"
+    )[1],
+    CI_Upper = confint(
+      c15_lmm,
+      parm = "conditionIntervention",
+      method = "Wald"
+    )[2],
+    P_Value =
+      coef(summary(c15_lmm))[
+        "conditionIntervention",
+        "Pr(>|t|)"
+      ],
+    Singular = isSingular(c15_lmm, tol = 1e-4)
+  )
+)
+
+updated_secondary_summary
+```
+
+```{r}
+# ==========================================
+# CLEAN MANUSCRIPT-READY SECONDARY TABLE
+# ==========================================
+
+updated_secondary_manuscript <- updated_secondary_summary %>%
+  mutate(
+    Outcome = recode(
+      Outcome,
+      "ALT" = "ALT",
+      "AST" = "AST",
+      "GGT" = "GGT",
+      "CHOL" = "Total cholesterol",
+      "LDL" = "LDL cholesterol",
+      "HDL" = "HDL cholesterol",
+      "TG" = "Triglycerides",
+      "Glucose" = "Fasting glucose",
+      "Insulin" = "Fasting insulin",
+      "C15:0" = "Plasma C15:0"
+    ),
+
+    Unit = recode(
+      Outcome,
+      "ALT" = "U/L",
+      "AST" = "U/L",
+      "GGT" = "U/L",
+      "Total cholesterol" = "mg/dL",
+      "LDL cholesterol" = "mg/dL",
+      "HDL cholesterol" = "mg/dL",
+      "Triglycerides" = "mg/dL",
+      "Fasting glucose" = "mg/dL",
+      "Fasting insulin" = "mU/mL",
+      "Plasma C15:0" = "µg/mL"
+    ),
+
+    `Intervention − observation estimate (95% CI)` =
+      sprintf(
+        "%.2f (%.2f to %.2f)",
+        Estimate,
+        CI_Lower,
+        CI_Upper
+      ),
+
+    `P value` = case_when(
+      P_Value < 0.001 ~ "<0.001",
+      TRUE ~ sprintf("%.3f", P_Value)
+    )
+  ) %>%
+  select(
+    Outcome,
+    Unit,
+    `Intervention − observation estimate (95% CI)`,
+    `P value`
+  ) %>%
+  as.data.frame()
+
+rownames(updated_secondary_manuscript) <- NULL
+
+updated_secondary_manuscript
+```
+
+```{r}
+knitr::kable(
+  updated_secondary_manuscript,
+  row.names = FALSE,
+  align = c("l", "c", "c", "c"),
+  caption = "Secondary Clinical Outcomes: Updated Analysis Plan"
+)
+```
+
+
+**Note:** Estimates represent the difference between intervention-period
+change and observation-period change from baseline-adjusted linear
+mixed-effects models. Negative estimates indicate a greater decrease
+during the intervention period relative to the observation period.
+Secondary outcomes were exploratory and P values were not adjusted for
+multiplicity under the updated analysis plan.
+
+
+All change-score mixed-effects models produced boundary (singular) fits,
+with participant-level random-intercept variance estimated at zero.
+
+## Updated Statistical Analysis Plan: Dietary Intake
+
+```{r}
+# ==========================================
+# UPDATED-PLAN NDSR MIXED-EFFECTS MODELS
+# ==========================================
+
+nutrients <- c(
+  "Energy",
+  "Fat",
+  "Carb",
+  "Protein",
+  "Cholesterol",
+  "SFA",
+  "Fructose"
+)
+```
+
+```{r}
+# ==========================================
+# FUNCTION: NDSR CHANGE-SCORE LMM
+#
+# Model:
+# nutrient change ~ study phase +
+#                   baseline nutrient +
+#                   participant random intercept
+# ==========================================
+
+run_ndsr_lmm <- function(nutrient, data = N12_data) {
+
+  v1 <- paste0(nutrient, "_V1")
+  v2 <- paste0(nutrient, "_V2")
+  v3 <- paste0(nutrient, "_V3")
+
+  # Two phase-specific change scores per participant
+  long_data <- bind_rows(
+
+    data.frame(
+      Study.ID = data$Study.ID,
+      condition = "Observation",
+      delta = data[[v2]] - data[[v1]],
+      baseline = data[[v1]]
+    ),
+
+    data.frame(
+      Study.ID = data$Study.ID,
+      condition = "Intervention",
+      delta = data[[v3]] - data[[v2]],
+      baseline = data[[v1]]
+    )
+  ) %>%
+    filter(
+      complete.cases(
+        Study.ID,
+        condition,
+        delta,
+        baseline
+      )
+    )
+
+  long_data$condition <- factor(
+    long_data$condition,
+    levels = c("Observation", "Intervention")
+  )
+
+  # Updated-plan model
+  model <- lmer(
+    delta ~
+      condition +
+      baseline +
+      (1 | Study.ID),
+    data = long_data,
+    REML = FALSE
+  )
+
+  model_summary <- coef(summary(model))
+
+  phase_ci <- confint(
+    model,
+    parm = "conditionIntervention",
+    method = "Wald"
+  )
+
+  vc <- as.data.frame(
+    VarCorr(model)
+  )
+
+  random_intercept_variance <-
+    vc$vcov[
+      vc$grp == "Study.ID" &
+        vc$var1 == "(Intercept)"
+    ]
+
+  list(
+    model = model,
+    data = long_data,
+
+    result = data.frame(
+      Nutrient = nutrient,
+
+      N_participants =
+        length(unique(long_data$Study.ID)),
+
+      Estimate =
+        unname(
+          model_summary[
+            "conditionIntervention",
+            "Estimate"
+          ]
+        ),
+
+      SE =
+        unname(
+          model_summary[
+            "conditionIntervention",
+            "Std. Error"
+          ]
+        ),
+
+      df =
+        unname(
+          model_summary[
+            "conditionIntervention",
+            "df"
+          ]
+        ),
+
+      CI_Lower =
+        unname(phase_ci[1]),
+
+      CI_Upper =
+        unname(phase_ci[2]),
+
+      P_Value =
+        unname(
+          model_summary[
+            "conditionIntervention",
+            "Pr(>|t|)"
+          ]
+        ),
+
+      Random_Intercept_Variance =
+        unname(random_intercept_variance),
+
+      Singular =
+        isSingular(
+          model,
+          tol = 1e-4
+        )
+    )
+  )
+}
+```
+
+```{r}
+# ==========================================
+# RUN ALL NDSR LMMs
+# ==========================================
+
+NDSR_lmm_objects <- lapply(
+  nutrients,
+  run_ndsr_lmm
+)
+
+names(NDSR_lmm_objects) <- nutrients
+```
+
+```{r}
+# ==========================================
+# NDSR LMM AUDIT TABLE
+# ==========================================
+
+NDSR_lmm_results <- bind_rows(
+  lapply(
+    NDSR_lmm_objects,
+    function(x) x$result
+  )
+)
+
+NDSR_lmm_results
+```
+
+```{r}
+# ==========================================
+# NDSR PROTOCOL RECONCILIATION
+# Original paired analysis vs updated LMM
+# ==========================================
+
+NDSR_original_difference <- NDSR_change_results %>%
+  filter(Phase == "difference") %>%
+  select(
+    Nutrient,
+    Original_Estimate = Mean_change,
+    Original_CI_Lower = CI_lower,
+    Original_CI_Upper = CI_upper,
+    Original_P = P_raw,
+    Original_P_FDR = P_FDR
+  )
+
+NDSR_updated_difference <- NDSR_lmm_results %>%
+  select(
+    Nutrient,
+    Updated_Estimate = Estimate,
+    Updated_CI_Lower = CI_Lower,
+    Updated_CI_Upper = CI_Upper,
+    Updated_P = P_Value,
+    Updated_Singular = Singular
+  )
+
+NDSR_reconciliation <- NDSR_original_difference %>%
+  left_join(
+    NDSR_updated_difference,
+    by = "Nutrient"
+  )
+
+NDSR_reconciliation
+```
+
+```{r}
+# ==========================================
+# FORMATTED NDSR RECONCILIATION TABLE
+# ==========================================
+
+NDSR_reconciliation_manuscript <- NDSR_reconciliation %>%
+  mutate(
+
+    Nutrient = recode(
+      Nutrient,
+      "Energy" = "Total energy",
+      "Fat" = "Total fat",
+      "Carb" = "Total carbohydrate",
+      "Protein" = "Total protein",
+      "Cholesterol" = "Dietary cholesterol",
+      "SFA" = "Saturated fat",
+      "Fructose" = "Fructose"
+    ),
+
+    `Original paired estimate (95% CI)` =
+      sprintf(
+        "%.2f (%.2f to %.2f)",
+        Original_Estimate,
+        Original_CI_Lower,
+        Original_CI_Upper
+      ),
+
+    `Original P` =
+      sprintf("%.3f", Original_P),
+
+    `Original FDR-adjusted P` =
+      sprintf("%.3f", Original_P_FDR),
+
+    `Updated LMM estimate (95% CI)` =
+      sprintf(
+        "%.2f (%.2f to %.2f)",
+        Updated_Estimate,
+        Updated_CI_Lower,
+        Updated_CI_Upper
+      ),
+
+    `Updated P` =
+      sprintf("%.3f", Updated_P)
+  ) %>%
+
+  select(
+    Nutrient,
+    `Original paired estimate (95% CI)`,
+    `Original P`,
+    `Original FDR-adjusted P`,
+    `Updated LMM estimate (95% CI)`,
+    `Updated P`
+  ) %>%
+
+  as.data.frame()
+
+rownames(NDSR_reconciliation_manuscript) <- NULL
+
+NDSR_reconciliation_manuscript
+```
+
+```{r}
+knitr::kable(
+  NDSR_reconciliation_manuscript,
+  row.names = FALSE,
+  caption = "NDSR Dietary Intake: Reconciliation of Original and Updated Analysis Plans"
+)
+```
+
+### Comparison of original and updated NDSR analyses
+
+Estimated intervention-versus-observation differences were identical
+between the original paired analyses and the updated baseline-adjusted
+mixed-effects analyses for all seven dietary variables. Statistical
+inference differed because the approaches used different variance
+estimation and covariate adjustment.
+
+Estimates represent intervention-period change minus observation-period change. Original analyses used paired t-tests with Benjamini–Hochberg false discovery rate adjustment across NDSR comparisons. Updated analyses used baseline-adjusted change-score linear mixed-effects models. All updated NDSR mixed models produced singular fits with participant-level random-intercept variance estimated at zero.
+
+Total protein intake was the only outcome for which interpretation differed:
+the phase difference was +11.6 g/day under both approaches, but was not
+significant in the original paired analysis (P = 0.107; FDR-adjusted
+P = 0.962) and was nominally significant in the updated mixed-effects
+analysis (P = 0.033). Because the updated model produced a singular fit
+with participant-level random-intercept variance estimated at zero, this
+finding is considered analysis-dependent rather than robust.
+
+## Updated Statistical Analysis Plan: Beverage Intake
+
+```{r}
+# ==========================================
+# UPDATED-PLAN BEVQ ANALYSES
+# Non-SSB beverages
+# ==========================================
+
+beverage_vars <- c(
+  "WholeMilk",
+  "ReducedFatMilk",
+  "LowFatFatFreeMilk",
+  "FruitJuice"
+)
+```
+
+```{r}
+# ==========================================
+# FUNCTION: BEVERAGE CHANGE-SCORE LMM
+#
+# Model:
+# beverage change ~ study phase +
+#                   baseline beverage intake +
+#                   participant random intercept
+# ==========================================
+
+run_beverage_lmm <- function(beverage, data = N12_data) {
+
+  v1 <- paste0(beverage, "_V1")
+  v2 <- paste0(beverage, "_V2")
+  v3 <- paste0(beverage, "_V3")
+
+  long_data <- bind_rows(
+
+    data.frame(
+      Study.ID = data$Study.ID,
+      condition = "Observation",
+      delta = data[[v2]] - data[[v1]],
+      baseline = data[[v1]]
+    ),
+
+    data.frame(
+      Study.ID = data$Study.ID,
+      condition = "Intervention",
+      delta = data[[v3]] - data[[v2]],
+      baseline = data[[v1]]
+    )
+  ) %>%
+    filter(
+      complete.cases(
+        Study.ID,
+        condition,
+        delta,
+        baseline
+      )
+    )
+
+  long_data$condition <- factor(
+    long_data$condition,
+    levels = c("Observation", "Intervention")
+  )
+
+  model <- lmer(
+    delta ~
+      condition +
+      baseline +
+      (1 | Study.ID),
+    data = long_data,
+    REML = FALSE
+  )
+
+  model_summary <- coef(summary(model))
+
+  phase_ci <- confint(
+    model,
+    parm = "conditionIntervention",
+    method = "Wald"
+  )
+
+  vc <- as.data.frame(VarCorr(model))
+
+  random_intercept_variance <-
+    vc$vcov[
+      vc$grp == "Study.ID" &
+        vc$var1 == "(Intercept)"
+    ]
+
+  list(
+    model = model,
+    data = long_data,
+
+    result = data.frame(
+      Beverage = beverage,
+
+      N_participants =
+        length(unique(long_data$Study.ID)),
+
+      Estimate =
+        unname(
+          model_summary[
+            "conditionIntervention",
+            "Estimate"
+          ]
+        ),
+
+      SE =
+        unname(
+          model_summary[
+            "conditionIntervention",
+            "Std. Error"
+          ]
+        ),
+
+      df =
+        unname(
+          model_summary[
+            "conditionIntervention",
+            "df"
+          ]
+        ),
+
+      CI_Lower =
+        unname(phase_ci[1]),
+
+      CI_Upper =
+        unname(phase_ci[2]),
+
+      P_Value =
+        unname(
+          model_summary[
+            "conditionIntervention",
+            "Pr(>|t|)"
+          ]
+        ),
+
+      Random_Intercept_Variance =
+        unname(random_intercept_variance),
+
+      Singular =
+        isSingular(
+          model,
+          tol = 1e-4
+        )
+    )
+  )
+}
+```
+
+```{r}
+# ==========================================
+# RUN UPDATED-PLAN BEVERAGE LMMs
+# ==========================================
+
+beverage_lmm_objects <- lapply(
+  beverage_vars,
+  run_beverage_lmm
+)
+
+names(beverage_lmm_objects) <- beverage_vars
+```
+```{r}
+# ==========================================
+# BEVERAGE LMM AUDIT TABLE
+# ==========================================
+
+beverage_lmm_results <- bind_rows(
+  lapply(
+    beverage_lmm_objects,
+    function(x) x$result
+  )
+)
+
+beverage_lmm_results
+```
+
+```{r}
+# ==========================================
+# SSB TWO-PART ANALYSIS
+# Step 1: Build visit-level dataset
+# ==========================================
+
+ssb_visit_long <- N12_data %>%
+  select(
+    Study.ID,
+    SSB_V1,
+    SSB_V2,
+    SSB_V3
+  ) %>%
+  pivot_longer(
+    cols = c(
+      SSB_V1,
+      SSB_V2,
+      SSB_V3
+    ),
+    names_to = "visit",
+    values_to = "SSB"
+  ) %>%
+  mutate(
+    visit = factor(
+      visit,
+      levels = c(
+        "SSB_V1",
+        "SSB_V2",
+        "SSB_V3"
+      ),
+      labels = c(
+        "Baseline",
+        "Week12",
+        "Week24"
+      )
+    ),
+
+    any_SSB = as.integer(SSB > 0)
+  )
+
+ssb_visit_long
+```
+
+```{r}
+# ==========================================
+# Step 2: SSB zero/nonzero summary
+# ==========================================
+
+ssb_zero_summary <- ssb_visit_long %>%
+  group_by(visit) %>%
+  summarise(
+    N = n(),
+    N_zero = sum(SSB == 0),
+    N_positive = sum(SSB > 0),
+    Percent_positive = 100 * mean(SSB > 0),
+    Median_all = median(SSB),
+    IQR_all = IQR(SSB),
+    .groups = "drop"
+  )
+
+ssb_zero_summary
+```
+
+```{r}
+# ==========================================
+# SSB: KEEP ONLY POSITIVE INTAKE VALUES
+# ==========================================
+
+ssb_positive <- ssb_visit_long %>%
+  filter(SSB > 0)
+
+ssb_positive
+```
+```{r}
+ssb_positive %>%
+  group_by(visit) %>%
+  summarise(
+    N_positive = n(),
+    Mean_positive = mean(SSB),
+    SD_positive = sd(SSB),
+    Median_positive = median(SSB),
+    IQR_positive = IQR(SSB),
+    .groups = "drop"
+  )
+```
+
+
+```{r}
+par(mfrow = c(1, 2))
+
+hist(
+  ssb_positive$SSB,
+  main = "Positive SSB intake",
+  xlab = "SSB intake (oz)"
+)
+
+hist(
+  log(ssb_positive$SSB),
+  main = "Log positive SSB intake",
+  xlab = "log(SSB intake)"
+)
+
+par(mfrow = c(1, 1))
+```
+
+
+```{r}
+# ==========================================
+# SSB TWO-PART MODEL
+# PART 1: Probability of any intake
+# ==========================================
+
+ssb_logistic <- glmer(
+  any_SSB ~
+    visit +
+    (1 | Study.ID),
+  data = ssb_visit_long,
+  family = binomial,
+  control = glmerControl(
+    optimizer = "bobyqa"
+  )
+)
+
+summary(ssb_logistic)
+
+VarCorr(ssb_logistic)
+
+isSingular(
+  ssb_logistic,
+  tol = 1e-4
+)
+```
+```{r}
+# ==========================================
+# PART 1 CONTRASTS
+# Logistic component
+# ==========================================
+
+ssb_logistic_emm <- emmeans(
+  ssb_logistic,
+  ~ visit,
+  type = "link"
+)
+
+ssb_logistic_contrasts <- contrast(
+  ssb_logistic_emm,
+  method = list(
+    "Observation: Week 12 - Baseline" =
+      c(-1, 1, 0),
+
+    "Intervention: Week 24 - Week 12" =
+      c(0, -1, 1),
+
+    "Intervention change - Observation change" =
+      c(1, -2, 1)
+  ),
+  adjust = "none"
+)
+
+summary(
+  ssb_logistic_contrasts,
+  infer = c(TRUE, TRUE)
+)
+```
+
+```{r}
+# ==========================================
+# SSB TWO-PART MODEL
+# PART 2: Amount among consumers
+# ==========================================
+
+ssb_positive <- ssb_visit_long %>%
+  filter(SSB > 0) %>%
+  mutate(
+    log_SSB = log(SSB)
+  )
+
+ssb_positive_lmm <- lmer(
+  log_SSB ~
+    visit +
+    (1 | Study.ID),
+  data = ssb_positive,
+  REML = FALSE
+)
+
+summary(ssb_positive_lmm)
+
+VarCorr(ssb_positive_lmm)
+
+isSingular(
+  ssb_positive_lmm,
+  tol = 1e-4
+)
+```
+```{r}
+# ==========================================
+# PART 2 CONTRASTS
+# Positive SSB volume
+# ==========================================
+
+ssb_positive_emm <- emmeans(
+  ssb_positive_lmm,
+  ~ visit
+)
+
+ssb_positive_contrasts <- contrast(
+  ssb_positive_emm,
+  method = list(
+    "Observation: Week 12 - Baseline" =
+      c(-1, 1, 0),
+
+    "Intervention: Week 24 - Week 12" =
+      c(0, -1, 1),
+
+    "Intervention change - Observation change" =
+      c(1, -2, 1)
+  ),
+  adjust = "none"
+)
+
+summary(
+  ssb_positive_contrasts,
+  infer = c(TRUE, TRUE)
+)
+```
+```{r}
+# ==========================================
+# SSB TWO-PART MODEL
+# MANUSCRIPT-READY RESULTS
+# ==========================================
+
+# Logistic component: key phase contrast
+ssb_logistic_results <- as.data.frame(
+  summary(
+    ssb_logistic_contrasts,
+    infer = c(TRUE, TRUE)
+  )
+)
+
+ssb_logistic_key <- ssb_logistic_results %>%
+  filter(
+    contrast ==
+      "Intervention change - Observation change"
+  )
+
+# Positive-volume component: key phase contrast
+ssb_positive_results <- as.data.frame(
+  summary(
+    ssb_positive_contrasts,
+    infer = c(TRUE, TRUE)
+  )
+)
+
+ssb_positive_key <- ssb_positive_results %>%
+  filter(
+    contrast ==
+      "Intervention change - Observation change"
+  )
+
+SSB_two_part_results <- data.frame(
+
+  Component = c(
+    "Probability of any SSB intake",
+    "SSB volume among consumers"
+  ),
+
+  Effect = c(
+    "Odds ratio",
+    "Ratio of geometric means"
+  ),
+
+  Estimate = c(
+    exp(ssb_logistic_key$estimate),
+    exp(ssb_positive_key$estimate)
+  ),
+
+  CI_Lower = c(
+    exp(ssb_logistic_key$asymp.LCL),
+    exp(ssb_positive_key$lower.CL)
+  ),
+
+  CI_Upper = c(
+    exp(ssb_logistic_key$asymp.UCL),
+    exp(ssb_positive_key$upper.CL)
+  ),
+
+  P_Value = c(
+    ssb_logistic_key$p.value,
+    ssb_positive_key$p.value
+  )
+)
+
+SSB_two_part_results
+```
+```{r}
+SSB_two_part_manuscript <- SSB_two_part_results %>%
+  mutate(
+    `Effect estimate (95% CI)` =
+      sprintf(
+        "%.2f (%.2f to %.2f)",
+        Estimate,
+        CI_Lower,
+        CI_Upper
+      ),
+
+    `P value` =
+      sprintf("%.3f", P_Value)
+  ) %>%
+  select(
+    Component,
+    Effect,
+    `Effect estimate (95% CI)`,
+    `P value`
+  )
+
+SSB_two_part_manuscript
+```
+
+```{r}
+# ==========================================
+# SSB: MEDIAN + Q1/Q3 FOR PHASE CHANGES
+# ==========================================
+
+ssb_summary <- data.frame(
+  Comparison = c(
+    "Observation period",
+    "Intervention period",
+    "Difference between phase changes"
+  ),
+
+  Median_change = c(
+    median(N12_data$SSB_change_obs, na.rm = TRUE),
+    median(N12_data$SSB_change_int, na.rm = TRUE),
+    median(N12_data$SSB_change_difference, na.rm = TRUE)
+  ),
+
+  Q1 = c(
+    quantile(N12_data$SSB_change_obs, 0.25, na.rm = TRUE),
+    quantile(N12_data$SSB_change_int, 0.25, na.rm = TRUE),
+    quantile(N12_data$SSB_change_difference, 0.25, na.rm = TRUE)
+  ),
+
+  Q3 = c(
+    quantile(N12_data$SSB_change_obs, 0.75, na.rm = TRUE),
+    quantile(N12_data$SSB_change_int, 0.75, na.rm = TRUE),
+    quantile(N12_data$SSB_change_difference, 0.75, na.rm = TRUE)
+  )
+)
+
+ssb_summary
+```
+
+
+### Sugar-sweetened beverage intake
+
+Because SSB intake was zero-inflated, the updated analysis plan was
+implemented using a two-part mixed-effects approach. The probability
+of any SSB intake did not differ between study phases (P = 1.000).
+Among observations with nonzero SSB intake, the intervention-versus-
+observation contrast in log-transformed intake was also not significant
+(ratio of geometric means 0.48, 95% CI 0.15 to 1.62; P = 0.228).
+Both components produced non-singular mixed-model fits.
+
+
+## Updated Statistical Analysis Plan: Exploratory Predictors of MRI-PDFF Response
+
+```{r}
+# ============================================================
+# EXPLORATORY PREDICTORS OF ABSOLUTE MRI-PDFF CHANGE
+# Updated analysis plan
+#
+# Outcome:
+#   Phase-specific absolute change in MRI-PDFF
+#
+# Model framework:
+#   delta_PDFF_absolute ~ condition + predictor + (1 | Study.ID)
+#
+# Predictors examined here:
+#   - Age
+#   - Sex
+#   - Baseline BMI
+#   - Baseline C15:0, continuous
+#   - Week 24 C15:0 >=5 µg/mL, categorical
+#   - Intervention-period change in C15:0
+#   - Observation-period change in C15:0
+#   - SSB variables retained for subsequent analyses
+# ============================================================
+
+
+# ------------------------------------------------------------
+# 1. BUILD EXPLORATORY PREDICTOR DATASET
+# ------------------------------------------------------------
+
+pdff_predictor_data <- pdff_delta_long %>%
+  left_join(
+    N12_data %>%
+      transmute(
+        Study.ID,
+
+        # Demographic / anthropometric predictors
+        Age = Age.V1,
+
+        Sex = factor(
+          Sex,
+          levels = c("F", "M")
+        ),
+
+        Baseline_BMI = BMI.V1,
+
+        # C15:0 predictors
+        Baseline_C15 = V1_C15,
+        Week12_C15 = V2_C15,
+        Week24_C15 = V3_C15,
+
+        # IMPORTANT:
+        # Categorical predictor is WEEK 24 C15:0 >=5 µg/mL
+        C15_threshold_W24 = factor(
+          ifelse(
+            V3_C15 >= 5,
+            ">=5",
+            "<5"
+          ),
+          levels = c("<5", ">=5")
+        ),
+
+        Delta_Int_C15 =
+          V3_C15 - V2_C15,
+
+        Delta_Obs_C15 =
+          V2_C15 - V1_C15,
+
+        # SSB predictors for later exploratory models
+        Baseline_SSB = SSB_V1,
+        Week12_SSB = SSB_V2,
+
+        Delta_Int_SSB =
+          SSB_V3 - SSB_V2,
+
+        Delta_Obs_SSB =
+          SSB_V2 - SSB_V1
+      ),
+    by = "Study.ID"
+  )
+
+
+# ------------------------------------------------------------
+# 2. QC CHECKS
+# ------------------------------------------------------------
+
+dim(pdff_predictor_data)
+
+names(pdff_predictor_data)
+
+# Sex reference category should be female
+levels(pdff_predictor_data$Sex)
+
+# Check Week 24 C15 threshold at PARTICIPANT level
+table(
+  N12_data$V3_C15 >= 5
+)
+
+# Check threshold factor in long predictor dataset
+# Counts will be doubled because each participant contributes
+# one observation-period and one intervention-period row
+table(
+  pdff_predictor_data$C15_threshold_W24
+)
+
+summary(
+  pdff_predictor_data %>%
+    select(
+      Age,
+      Sex,
+      Baseline_BMI,
+      Baseline_C15,
+      Week12_C15,
+      Week24_C15,
+      C15_threshold_W24,
+      Delta_Int_C15,
+      Delta_Obs_C15,
+      Baseline_SSB,
+      Week12_SSB,
+      Delta_Int_SSB,
+      Delta_Obs_SSB
+    )
+)
+
+
+# ============================================================
+# 3. AGE
+# ============================================================
+
+pdff_age_lmm <- lmer(
+  delta_PDFF_absolute ~
+    condition +
+    Age +
+    (1 | Study.ID),
+  data = pdff_predictor_data,
+  REML = FALSE
+)
+
+summary(pdff_age_lmm)
+
+isSingular(
+  pdff_age_lmm,
+  tol = 1e-4
+)
+
+
+# ============================================================
+# 4. SEX
+# Female is reference category
+# ============================================================
+
+pdff_sex_lmm <- lmer(
+  delta_PDFF_absolute ~
+    condition +
+    Sex +
+    (1 | Study.ID),
+  data = pdff_predictor_data,
+  REML = FALSE
+)
+
+summary(pdff_sex_lmm)
+
+isSingular(
+  pdff_sex_lmm,
+  tol = 1e-4
+)
+
+
+# ============================================================
+# 5. BASELINE BMI
+# ============================================================
+
+pdff_bmi_lmm <- lmer(
+  delta_PDFF_absolute ~
+    condition +
+    Baseline_BMI +
+    (1 | Study.ID),
+  data = pdff_predictor_data,
+  REML = FALSE
+)
+
+summary(pdff_bmi_lmm)
+
+isSingular(
+  pdff_bmi_lmm,
+  tol = 1e-4
+)
+
+
+# ============================================================
+# 6. BASELINE C15:0 — CONTINUOUS
+# ============================================================
+
+pdff_c15_baseline_lmm <- lmer(
+  delta_PDFF_absolute ~
+    condition +
+    Baseline_C15 +
+    (1 | Study.ID),
+  data = pdff_predictor_data,
+  REML = FALSE
+)
+
+summary(pdff_c15_baseline_lmm)
+
+isSingular(
+  pdff_c15_baseline_lmm,
+  tol = 1e-4
+)
+
+
+# ============================================================
+# 7. WEEK 24 C15:0 >=5 µg/mL — CATEGORICAL
+#
+# <5 µg/mL is reference group.
+# This replaces the earlier INCORRECT version that used V1_C15.
+# ============================================================
+
+pdff_c15_threshold_lmm <- lmer(
+  delta_PDFF_absolute ~
+    condition +
+    C15_threshold_W24 +
+    (1 | Study.ID),
+  data = pdff_predictor_data,
+  REML = FALSE
+)
+
+summary(pdff_c15_threshold_lmm)
+
+isSingular(
+  pdff_c15_threshold_lmm,
+  tol = 1e-4
+)
+
+
+# ============================================================
+# 8. INTERVENTION-PERIOD CHANGE IN C15:0
+# Week 24 - Week 12
+# ============================================================
+
+pdff_c15_int_lmm <- lmer(
+  delta_PDFF_absolute ~
+    condition +
+    Delta_Int_C15 +
+    (1 | Study.ID),
+  data = pdff_predictor_data,
+  REML = FALSE
+)
+
+summary(pdff_c15_int_lmm)
+
+isSingular(
+  pdff_c15_int_lmm,
+  tol = 1e-4
+)
+
+
+# ============================================================
+# 9. OBSERVATION-PERIOD CHANGE IN C15:0
+# Week 12 - Baseline
+# ============================================================
+
+pdff_c15_obs_lmm <- lmer(
+  delta_PDFF_absolute ~
+    condition +
+    Delta_Obs_C15 +
+    (1 | Study.ID),
+  data = pdff_predictor_data,
+  REML = FALSE
+)
+
+summary(pdff_c15_obs_lmm)
+
+isSingular(
+  pdff_c15_obs_lmm,
+  tol = 1e-4
+)
+```
+
+```{r}
+# ============================================================
+# 10. EXTRACT EXPLORATORY PREDICTOR RESULTS
+# ============================================================
+
+extract_predictor_result <- function(
+  model,
+  predictor_term,
+  predictor_label
+) {
+
+  model_summary <- coef(summary(model))
+
+  ci <- confint(
+    model,
+    parm = predictor_term,
+    method = "Wald"
+  )
+
+  data.frame(
+    Predictor = predictor_label,
+
+    Estimate = unname(
+      model_summary[
+        predictor_term,
+        "Estimate"
+      ]
+    ),
+
+    SE = unname(
+      model_summary[
+        predictor_term,
+        "Std. Error"
+      ]
+    ),
+
+    CI_Lower = unname(ci[1]),
+
+    CI_Upper = unname(ci[2]),
+
+    P_Value = unname(
+      model_summary[
+        predictor_term,
+        "Pr(>|t|)"
+      ]
+    ),
+
+    Singular = isSingular(
+      model,
+      tol = 1e-4
+    )
+  )
+}
+
+
+pdff_predictor_results <- bind_rows(
+
+  extract_predictor_result(
+    pdff_age_lmm,
+    "Age",
+    "Age, per year"
+  ),
+
+  extract_predictor_result(
+    pdff_sex_lmm,
+    "SexM",
+    "Male sex"
+  ),
+
+  extract_predictor_result(
+    pdff_bmi_lmm,
+    "Baseline_BMI",
+    "Baseline BMI, per kg/m²"
+  ),
+
+  extract_predictor_result(
+    pdff_c15_baseline_lmm,
+    "Baseline_C15",
+    "Baseline C15:0, per µg/mL"
+  ),
+
+  extract_predictor_result(
+    pdff_c15_threshold_lmm,
+    "C15_threshold_W24>=5",
+    "Week 24 C15:0 ≥5 µg/mL"
+  ),
+
+  extract_predictor_result(
+    pdff_c15_int_lmm,
+    "Delta_Int_C15",
+    "Intervention-period change in C15:0"
+  ),
+
+  extract_predictor_result(
+    pdff_c15_obs_lmm,
+    "Delta_Obs_C15",
+    "Observation-period change in C15:0"
+  )
+)
+
+pdff_predictor_results
+```
+
+
+```{r}
+# ==========================================
+# MANUSCRIPT-READY EXPLORATORY PREDICTOR TABLE
+# ==========================================
+
+pdff_predictor_manuscript <- pdff_predictor_results %>%
+  mutate(
+    `Estimate (95% CI), percentage points` =
+      sprintf(
+        "%.2f (%.2f to %.2f)",
+        Estimate,
+        CI_Lower,
+        CI_Upper
+      ),
+
+    `P value` = case_when(
+      P_Value < 0.001 ~ "<0.001",
+      TRUE ~ sprintf("%.3f", P_Value)
+    )
+  ) %>%
+  select(
+    Predictor,
+    `Estimate (95% CI), percentage points`,
+    `P value`
+  ) %>%
+  as.data.frame()
+
+rownames(pdff_predictor_manuscript) <- NULL
+
+pdff_predictor_manuscript
+```
+
+```{r}
+# ==========================================
+# SSB EXPLORATORY PREDICTORS OF PDFF CHANGE
+# ==========================================
+
+# 1. Intervention-period change in SSB
+pdff_ssb_int_lmm <- lmer(
+  delta_PDFF_absolute ~
+    condition +
+    Delta_Int_SSB +
+    (1 | Study.ID),
+  data = pdff_predictor_data,
+  REML = FALSE
+)
+
+summary(pdff_ssb_int_lmm)
+
+isSingular(
+  pdff_ssb_int_lmm,
+  tol = 1e-4
+)
+```
+
+
+```{r}
+# 2. Week 12 SSB intake
+pdff_ssb_week12_lmm <- lmer(
+  delta_PDFF_absolute ~
+    condition +
+    Week12_SSB +
+    (1 | Study.ID),
+  data = pdff_predictor_data,
+  REML = FALSE
+)
+
+summary(pdff_ssb_week12_lmm)
+
+isSingular(
+  pdff_ssb_week12_lmm,
+  tol = 1e-4
+)
+```
+
+
+```{r}
+# ==========================================
+# SSB EXPLORATORY PREDICTOR MODEL
+# Δ Intervention SSB + Week 12 SSB together
+# ==========================================
+
+pdff_ssb_joint_lmm <- lmer(
+  delta_PDFF_absolute ~
+    condition +
+    Delta_Int_SSB +
+    Week12_SSB +
+    (1 | Study.ID),
+  data = pdff_predictor_data,
+  REML = FALSE
+)
+
+summary(pdff_ssb_joint_lmm)
+
+isSingular(
+  pdff_ssb_joint_lmm,
+  tol = 1e-4
+)
+```
+
+### Sugar-sweetened beverage predictors
+
+Intervention-period change in SSB intake was not associated with
+MRI-PDFF change when evaluated alone (β = -0.004 percentage points
+per oz, P = 0.557).
+
+In an alternative model additionally adjusting for Week-12 SSB intake,
+the coefficient for intervention-period SSB change was -0.023
+percentage points per oz (P = 0.078). Neither analysis provided
+statistically significant evidence of an association.
+
+
+
+```{r}
+# ============================================================
+# SUPPLEMENTARY TABLE S6
+# Exploratory predictors of absolute MRI-PDFF change
+# Updated statistical analysis plan
+# ============================================================
+
+s6_predictor_results <- bind_rows(
+
+  extract_predictor_result(
+    pdff_age_lmm,
+    "Age",
+    "Age, per year"
+  ),
+
+  extract_predictor_result(
+    pdff_sex_lmm,
+    "SexM",
+    "Male sex"
+  ),
+
+  extract_predictor_result(
+    pdff_bmi_lmm,
+    "Baseline_BMI",
+    "Baseline BMI, per kg/m²"
+  ),
+
+  extract_predictor_result(
+    pdff_c15_threshold_lmm,
+    "C15_threshold_W24>=5",
+    "Week 24 plasma C15:0 ≥5 µg/mL"
+  ),
+
+  extract_predictor_result(
+    pdff_c15_int_lmm,
+    "Delta_Int_C15",
+    "Intervention-period change in plasma C15:0, per µg/mL"
+  ),
+
+  extract_predictor_result(
+    pdff_ssb_int_lmm,
+    "Delta_Int_SSB",
+    "Intervention-period change in SSB intake, per oz"
+  )
+)
+
+supp_table_s6 <- s6_predictor_results %>%
+  mutate(
+    `β (95% CI), percentage points` = case_when(
+      Predictor == "Intervention-period change in SSB intake, per oz" ~
+        sprintf(
+          "%.3f (%.3f to %.3f)",
+          Estimate,
+          CI_Lower,
+          CI_Upper
+        ),
+      TRUE ~
+        sprintf(
+          "%.2f (%.2f to %.2f)",
+          Estimate,
+          CI_Lower,
+          CI_Upper
+        )
+    ),
+
+    `P value` = case_when(
+      P_Value < 0.001 ~ "<0.001",
+      TRUE ~ sprintf("%.3f", P_Value)
+    )
+  ) %>%
+  select(
+    Predictor,
+    `β (95% CI), percentage points`,
+    `P value`
+  ) %>%
+  as.data.frame()
+
+rownames(supp_table_s6) <- NULL
+
+supp_table_s6
+```
+
+
+```{r}
+# ==========================================
+# EXPLORATORY MULTIVARIABLE PDFF MODEL
+# Reproduction of historical adjusted model
+# ==========================================
+
+pdff_adjusted_lmm <- lmer(
+  delta_PDFF_absolute ~
+    condition +
+    baseline_PDFF +
+    C15_threshold_W24 +
+    Delta_Int_SSB +
+    (1 | Study.ID),
+  data = pdff_predictor_data,
+  REML = FALSE
+)
+
+summary(pdff_adjusted_lmm)
+
+VarCorr(pdff_adjusted_lmm)
+
+isSingular(
+  pdff_adjusted_lmm,
+  tol = 1e-4
+)
+
+confint(
+  pdff_adjusted_lmm,
+  method = "Wald"
+)
+```
+
+```{r}
+# ==========================================
+# HISTORICAL MULTIVARIABLE PDFF SENSITIVITY MODEL
+# Satterthwaite-consistent CIs and P values
+# ==========================================
+
+pdff_adjusted_summary <- coef(
+  summary(pdff_adjusted_lmm)
+)
+
+terms <- c(
+  "conditionIntervention",
+  "baseline_PDFF",
+  "C15_threshold_W24>=5",
+  "Delta_Int_SSB"
+)
+
+pdff_adjusted_results <- data.frame(
+  Predictor = c(
+    "Intervention vs observation phase",
+    "Baseline MRI-PDFF, per percentage point",
+    "Week 24 C15:0 ≥5 µg/mL",
+    "Intervention-period change in SSB, per 8 oz"
+  ),
+
+  Estimate = pdff_adjusted_summary[
+    terms,
+    "Estimate"
+  ],
+
+  SE = pdff_adjusted_summary[
+    terms,
+    "Std. Error"
+  ],
+
+  df = pdff_adjusted_summary[
+    terms,
+    "df"
+  ],
+
+  P_Value = pdff_adjusted_summary[
+    terms,
+    "Pr(>|t|)"
+  ]
+)
+
+# Convert SSB effect from per 1 oz to per 8 oz
+pdff_adjusted_results$Estimate[4] <-
+  pdff_adjusted_results$Estimate[4] * 8
+
+pdff_adjusted_results$SE[4] <-
+  pdff_adjusted_results$SE[4] * 8
+
+
+# Satterthwaite t-based 95% CIs
+pdff_adjusted_results <- pdff_adjusted_results %>%
+  mutate(
+    t_crit = qt(
+      0.975,
+      df = df
+    ),
+
+    CI_Lower =
+      Estimate - t_crit * SE,
+
+    CI_Upper =
+      Estimate + t_crit * SE
+  )
+```
+
+
+```{r}
+pdff_adjusted_manuscript <- pdff_adjusted_results %>%
+  mutate(
+    `Estimate (95% CI)` =
+      sprintf(
+        "%.2f (%.2f to %.2f)",
+        Estimate,
+        CI_Lower,
+        CI_Upper
+      ),
+
+    `P value` = case_when(
+      P_Value < 0.001 ~ "<0.001",
+      TRUE ~ sprintf("%.3f", P_Value)
+    )
+  ) %>%
+  select(
+    Predictor,
+    `Estimate (95% CI)`,
+    `P value`
+  ) %>%
+  as.data.frame()
+
+rownames(pdff_adjusted_manuscript) <- NULL
+
+pdff_adjusted_manuscript
+```
+
+
+### Exploratory multivariable model
+
+The historical updated-plan multivariable model was reproduced using
+study phase, baseline MRI-PDFF, Week-24 C15:0 ≥5 µg/mL, and
+intervention-period change in SSB intake. The intervention effect remained
+approximately -5.6 percentage points. Week-24 C15:0 ≥5 µg/mL was associated
+with an estimated additional -1.9 percentage-point difference in MRI-PDFF
+change, although this did not meet the conventional threshold for
+statistical significance (P = 0.052). Intervention-period SSB change was
+not associated with MRI-PDFF change.
+
+As with the other change-score mixed-effects models, this model produced
+a singular fit with participant-level random-intercept variance estimated
+at zero and is therefore retained as an exploratory reproduction of the
+updated analysis rather than as the principal basis for inference.
+
+## Updated Statistical Analysis Plan: Anthropometric and Body-Composition Outcomes
+
+```{r}
+# ============================================================
+# UPDATED-PLAN ANTHROPOMETRIC / BODY-COMPOSITION ANALYSES
+#
+# Exploratory secondary analyses
+#
+# Model:
+# phase-specific change ~ condition + baseline value +
+#                         (1 | Study.ID)
+# ============================================================
+```
+
+```{r}
+# ------------------------------------------------------------
+# 1. DEFINE ANTHROPOMETRIC VARIABLES
+# ------------------------------------------------------------
+
+anthro_map <- list(
+
+  Height = c(
+    V1 = "Height.V1",
+    V2 = "Height.V2",
+    V3 = "Height.V3"
+  ),
+
+  Weight = c(
+    V1 = "Weight.V1",
+    V2 = "Weight.V2",
+    V3 = "Weight.V3"
+  ),
+
+  BMI = c(
+    V1 = "BMI.V1",
+    V2 = "BMI.V2",
+    V3 = "BMI.V3"
+  ),
+
+  BMIZ = c(
+    V1 = "BMI.Z.V1",
+    V2 = "BMI.Z.V2",
+    V3 = "BMI.Z.V3"
+  ),
+
+  BFPercent = c(
+    V1 = "BF.Pct.V1",
+    V2 = "BF.Pct.V2",
+    V3 = "BF.Pct.V3"
+  )
+)
+```
+
+```{r}
+# ------------------------------------------------------------
+# 2. FUNCTION TO RUN UPDATED-PLAN LMM
+# ------------------------------------------------------------
+
+run_anthro_lmm <- function(
+  variable,
+  var_names,
+  data = N12_data
+) {
+
+  v1 <- data[[var_names["V1"]]]
+  v2 <- data[[var_names["V2"]]]
+  v3 <- data[[var_names["V3"]]]
+
+  # Convert body-fat proportion to percentage
+  if (variable == "BFPercent") {
+    v1 <- v1 * 100
+    v2 <- v2 * 100
+    v3 <- v3 * 100
+  }
+
+  long_data <- bind_rows(
+
+    data.frame(
+      Study.ID = data$Study.ID,
+      condition = "Observation",
+      delta = v2 - v1,
+      baseline = v1
+    ),
+
+    data.frame(
+      Study.ID = data$Study.ID,
+      condition = "Intervention",
+      delta = v3 - v2,
+      baseline = v1
+    )
+  ) %>%
+    filter(
+      complete.cases(
+        Study.ID,
+        condition,
+        delta,
+        baseline
+      )
+    )
+
+  long_data$condition <- factor(
+    long_data$condition,
+    levels = c(
+      "Observation",
+      "Intervention"
+    )
+  )
+
+  model <- lmer(
+    delta ~
+      condition +
+      baseline +
+      (1 | Study.ID),
+    data = long_data,
+    REML = FALSE
+  )
+
+  model_summary <- coef(summary(model))
+
+  # Use Satterthwaite-consistent t-based CI
+  estimate <- model_summary[
+    "conditionIntervention",
+    "Estimate"
+  ]
+
+  se <- model_summary[
+    "conditionIntervention",
+    "Std. Error"
+  ]
+
+  df <- model_summary[
+    "conditionIntervention",
+    "df"
+  ]
+
+  p_value <- model_summary[
+    "conditionIntervention",
+    "Pr(>|t|)"
+  ]
+
+  t_crit <- qt(
+    0.975,
+    df = df
+  )
+
+  ci_lower <- estimate - t_crit * se
+  ci_upper <- estimate + t_crit * se
+
+  vc <- as.data.frame(
+    VarCorr(model)
+  )
+
+  random_intercept_variance <-
+    vc$vcov[
+      vc$grp == "Study.ID" &
+        vc$var1 == "(Intercept)"
+    ]
+
+  list(
+
+    model = model,
+
+    data = long_data,
+
+    result = data.frame(
+      Variable = variable,
+
+      N_participants =
+        length(unique(long_data$Study.ID)),
+
+      Estimate =
+        unname(estimate),
+
+      SE =
+        unname(se),
+
+      df =
+        unname(df),
+
+      CI_Lower =
+        unname(ci_lower),
+
+      CI_Upper =
+        unname(ci_upper),
+
+      P_Value =
+        unname(p_value),
+
+      Random_Intercept_Variance =
+        unname(random_intercept_variance),
+
+      Singular =
+        isSingular(
+          model,
+          tol = 1e-4
+        )
+    )
+  )
+}
+```
+
+```{r}
+# ------------------------------------------------------------
+# 3. RUN ALL FIVE MODELS
+# ------------------------------------------------------------
+
+anthro_lmm_objects <- lapply(
+  names(anthro_map),
+  function(x) {
+    run_anthro_lmm(
+      variable = x,
+      var_names = anthro_map[[x]]
+    )
+  }
+)
+
+names(anthro_lmm_objects) <-
+  names(anthro_map)
+```
+
+```{r}
+# ------------------------------------------------------------
+# 4. UPDATED-PLAN ANTHROPOMETRIC AUDIT TABLE
+# ------------------------------------------------------------
+
+anthro_lmm_results <- bind_rows(
+  lapply(
+    anthro_lmm_objects,
+    function(x) x$result
+  )
+)
+
+anthro_lmm_results
+```
+
+```{r}
+# ------------------------------------------------------------
+# 5. MANUSCRIPT-READY TABLE
+# ------------------------------------------------------------
+
+anthro_lmm_manuscript <- anthro_lmm_results %>%
+  mutate(
+
+    Variable = recode(
+      Variable,
+      "Height" = "Height",
+      "Weight" = "Weight",
+      "BMI" = "BMI",
+      "BMIZ" = "BMI z-score",
+      "BFPercent" = "Body fat"
+    ),
+
+    Unit = recode(
+      Variable,
+      "Height" = "cm",
+      "Weight" = "kg",
+      "BMI" = "kg/m²",
+      "BMI z-score" = "",
+      "Body fat" = "percentage points"
+    ),
+
+    `Intervention − observation estimate (95% CI)` =
+      sprintf(
+        "%.2f (%.2f to %.2f)",
+        Estimate,
+        CI_Lower,
+        CI_Upper
+      ),
+
+    `P value` = case_when(
+      P_Value < 0.001 ~ "<0.001",
+      TRUE ~ sprintf("%.3f", P_Value)
+    )
+  ) %>%
+  select(
+    Variable,
+    Unit,
+    `Intervention − observation estimate (95% CI)`,
+    `P value`
+  ) %>%
+  as.data.frame()
+
+rownames(anthro_lmm_manuscript) <- NULL
+
+anthro_lmm_manuscript
+```
+### Comparison of original and updated anthropometric analyses
+
+Anthropometric and body-composition measures were analyzed according to
+both the original and updated analysis frameworks. The original analysis
+used within-participant comparisons of observation- and intervention-period
+changes, with nonparametric testing where distributional assumptions were
+not met. The updated exploratory analysis used baseline-adjusted
+change-score linear mixed-effects models.
+
+Conclusions were consistent across approaches. There was no evidence that
+changes in height, weight, BMI, BMI z-score, or body-fat percentage differed
+between the intervention and observation phases. The updated models for BMI,
+BMI z-score, and body-fat percentage produced singular fits, whereas the
+height and weight models were non-singular.
+
+### Exploratory mediation analysis
+
+The original protocol specified a sequential mediation analysis in which
+study period would serve as the predictor, anthropometric measures as
+potential mediators, and primary or secondary study outcomes as dependent
+variables. The protocol required evidence that study period significantly
+predicted both the dependent outcome and the proposed mediator before
+proceeding to formal mediation testing.
+
+Although study phase significantly predicted change in MRI-PDFF, none of
+the anthropometric or body-composition measures demonstrated a significant
+intervention-versus-observation phase difference. Therefore, the
+prespecified prerequisite that study period predict the proposed mediator
+was not met, and formal mediation analysis was not pursued.
+
+### Missing data and additional sensitivity analyses
+
+All 20 participants completed the three study visits used in the primary
+analysis; therefore, no imputation was required. Missing-data sensitivity
+analyses specified for a high proportion of missing data were not
+triggered. Additional WGEE or resampling analyses described as alternative
+or discrepancy-driven approaches in the original protocol were not
+required for the protocol-concordant paired primary analysis.
+
+### Safety analyses
+
+No adverse events were reported during the study. Accordingly, there were
+no adverse events to summarize by system organ class, severity, seriousness,
+relatedness to study procedures, or study phase. No serious adverse events
+or unanticipated problems were reported.
+
+# Manuscript Tables
+
+## Table 1: Participant Characteristics and Visit-Wise Descriptive Data
+```{r}
+# ==========================================
+# TABLE 1: VISIT-WISE DESCRIPTIVE DATA
+# ==========================================
+
+table1 <- visit_table_final
+
+names(table1)[2:4] <- c(
+  "Baseline (V1)\nN = 20",
+  "Week 12 (V2)\nN = 20",
+  "Week 24 (V3)\nN = 20"
+)
+
+table1
+```
+
+
+```{r}
+# ==========================================
+# TABLE 1: MANUSCRIPT-READY DESCRIPTIVE DATA
+# ==========================================
+
+# Helper: round every number contained in a formatted character string
+round_cell <- function(x, digits = 1) {
+  str_replace_all(
+    x,
+    "-?\\d+\\.?\\d*",
+    function(z) {
+      formatC(
+        as.numeric(z),
+        format = "f",
+        digits = digits
+      )
+    }
+  )
+}
+
+table1_manuscript <- table1 %>%
+
+  # Clean manuscript-style row labels
+  mutate(
+    Characteristic = recode(
+      Characteristic,
+      "Height (cm)" = "Height, cm",
+      "Weight (kg)" = "Weight, kg",
+      "BMI (kg/m²)" = "BMI, kg/m²",
+      "BMI z-score" = "BMI z-score",
+      "Body fat (%)" = "Body fat, %",
+      "Systolic blood pressure (mmHg)" = "Systolic blood pressure, mmHg",
+      "Diastolic blood pressure (mmHg)" = "Diastolic blood pressure, mmHg",
+      "MRI-PDFF (%)" = "MRI-PDFF, %",
+      "ALT (U/L)" = "ALT, U/L",
+      "AST (U/L)" = "AST, U/L",
+      "GGT (U/L)" = "GGT, U/L",
+      "Fasting glucose" = "Fasting glucose, mg/dL",
+      "Fasting insulin" = "Fasting insulin, mU/mL",
+      "HbA1c (%)" = "HbA1c, %",
+      "Total cholesterol" = "Total cholesterol, mg/dL",
+      "LDL cholesterol" = "LDL cholesterol, mg/dL",
+      "HDL cholesterol" = "HDL cholesterol, mg/dL",
+      "Triglycerides" = "Triglycerides, mg/dL",
+      "Plasma C15:0 (mcg/mL)" = "Plasma C15:0, μg/mL"
+    )
+  ) %>%
+
+  # Manuscript rounding:
+  # generally 1 decimal; BMI z-score and C15:0 at 2 decimals
+  mutate(
+    across(
+      -Characteristic,
+      ~ case_when(
+        Characteristic == "BMI z-score" ~ round_cell(.x, 2),
+        Characteristic == "Plasma C15:0, μg/mL" ~ round_cell(.x, 2),
+        TRUE ~ round_cell(.x, 1)
+      )
+    )
+  ) %>%
+
+  # Put variables in a clinically logical order
+  mutate(
+    Characteristic = factor(
+      Characteristic,
+      levels = c(
+        "Height, cm",
+        "Weight, kg",
+        "BMI, kg/m²",
+        "BMI z-score",
+        "Body fat, %",
+        "MRI-PDFF, %",
+        "ALT, U/L",
+        "AST, U/L",
+        "GGT, U/L",
+        "Fasting glucose, mg/dL",
+        "Fasting insulin, mU/mL",
+        "HbA1c, %",
+        "Total cholesterol, mg/dL",
+        "LDL cholesterol, mg/dL",
+        "HDL cholesterol, mg/dL",
+        "Triglycerides, mg/dL",
+        "Plasma C15:0, μg/mL",
+        "Systolic blood pressure, mmHg",
+        "Diastolic blood pressure, mmHg"
+      )
+    )
+  ) %>%
+  arrange(Characteristic) %>%
+  mutate(Characteristic = as.character(Characteristic))
+
+table1_manuscript
+```
+```{r}
+age_row <- data.frame(
+  Characteristic = "Age, years",
+  `Baseline (V1)\nN = 20` = sprintf(
+    "%.1f (%.1f–%.1f)",
+    median(N12_data$Age.V1, na.rm = TRUE),
+    quantile(N12_data$Age.V1, 0.25, na.rm = TRUE),
+    quantile(N12_data$Age.V1, 0.75, na.rm = TRUE)
+  ),
+  `Week 12 (V2)\nN = 20` = "—",
+  `Week 24 (V3)\nN = 20` = "—",
+  check.names = FALSE
+)
+
+age_row
+```
+
+```{r}
+demo_rows <- data.frame(
+  Characteristic = c(
+    "Female sex, n (%)",
+    "Male sex, n (%)",
+    "Hispanic ethnicity, n (%)"
+  ),
+  `Baseline (V1)\nN = 20` = c(
+    "6 (30)",
+    "14 (70)",
+    "20 (100)"
+  ),
+  `Week 12 (V2)\nN = 20` = c("—", "—", "—"),
+  `Week 24 (V3)\nN = 20` = c("—", "—", "—"),
+  check.names = FALSE
+)
+
+demo_rows
+```
+
+```{r}
+table1_final <- bind_rows(
+  age_row,
+  demo_rows,
+  table1_manuscript
+)
+
+table1_final
+```
+
+## Table 2: Original-Protocol Primary and Secondary Outcomes
+
+```{r}
+# ==========================================
+# FREEZE ORIGINAL-PROTOCOL RESULTS
+# ==========================================
+
+original_primary_abs <- primary_results
+original_primary_rel <- relative_primary_results
+original_secondary_clinical <- secondary_results
+original_metabolic <- metabolic_results
+original_c15 <- c15_results
+```
+
+```{r}
+# ==========================================
+# TABLE 2: ORIGINAL-PROTOCOL OUTCOMES
+# ==========================================
+
+# ---------- Formatting helpers ----------
+
+fmt_p <- function(p) {
+  ifelse(
+    is.na(p), "—",
+    ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))
+  )
+}
+
+fmt_mean_ci <- function(est, lo, hi, digits = 1) {
+  paste0(
+    sprintf(paste0("%+.", digits, "f"), est),
+    " (",
+    sprintf(paste0("%.", digits, "f"), lo),
+    " to ",
+    sprintf(paste0("%.", digits, "f"), hi),
+    ")"
+  )
+}
+
+fmt_median_iqr <- function(est, q1, q3, digits = 1) {
+  paste0(
+    sprintf(paste0("%+.", digits, "f"), est),
+    " (",
+    sprintf(paste0("%.", digits, "f"), q1),
+    " to ",
+    sprintf(paste0("%.", digits, "f"), q3),
+    ")"
+  )
+}
+
+
+# ==========================================
+# 1. PRIMARY MRI-PDFF
+# ==========================================
+
+primary_rows <- tibble(
+  Outcome = c(
+    "MRI-PDFF, percentage points",
+    "Relative MRI-PDFF change, %"
+  ),
+
+  `Observation-phase change` = c(
+    fmt_mean_ci(
+      original_primary_abs$Mean_Change[1],
+      original_primary_abs$CI_Lower[1],
+      original_primary_abs$CI_Upper[1]
+    ),
+
+    fmt_mean_ci(
+      original_primary_rel$Mean_Change[1] * 100,
+      original_primary_rel$CI_Lower[1] * 100,
+      original_primary_rel$CI_Upper[1] * 100
+    )
+  ),
+
+  `Intervention-phase change` = c(
+    fmt_mean_ci(
+      original_primary_abs$Mean_Change[2],
+      original_primary_abs$CI_Lower[2],
+      original_primary_abs$CI_Upper[2]
+    ),
+
+    fmt_mean_ci(
+      original_primary_rel$Mean_Change[2] * 100,
+      original_primary_rel$CI_Lower[2] * 100,
+      original_primary_rel$CI_Upper[2] * 100
+    )
+  ),
+
+  `Between-phase difference` = c(
+    fmt_mean_ci(
+      original_primary_abs$Mean_Change[3],
+      original_primary_abs$CI_Lower[3],
+      original_primary_abs$CI_Upper[3]
+    ),
+
+    fmt_mean_ci(
+      original_primary_rel$Mean_Change[3] * 100,
+      original_primary_rel$CI_Lower[3] * 100,
+      original_primary_rel$CI_Upper[3] * 100
+    )
+  ),
+
+  `P value` = c(
+    fmt_p(original_primary_abs$P_Raw[3]),
+    fmt_p(original_primary_rel$P_Raw[3])
+  ),
+
+  `Adjusted P value` = c(
+    fmt_p(original_primary_abs$P_Holm[3]),
+    fmt_p(original_primary_rel$P_Holm[3])
+  )
+)
+
+
+# ==========================================
+# 2. LIVER ENZYMES + LIPIDS
+# ==========================================
+
+clinical_fmt <- original_secondary_clinical %>%
+  mutate(
+    Outcome = recode(
+      Variable,
+      ALT  = "ALT, U/L",
+      AST  = "AST, U/L",
+      GGT  = "GGT, U/L",
+      CHOL = "Total cholesterol, mg/dL",
+      LDL  = "LDL cholesterol, mg/dL",
+      HDL  = "HDL cholesterol, mg/dL",
+      TG   = "Triglycerides, mg/dL"
+    )
+  ) %>%
+  rowwise() %>%
+  mutate(
+    Change = if (Method == "Paired t-test") {
+      fmt_mean_ci(Estimate, CI_lower, CI_upper)
+    } else {
+      fmt_median_iqr(Estimate, Q1, Q3)
+    }
+  ) %>%
+  ungroup()
+
+clinical_rows <- clinical_fmt %>%
+  select(Outcome, Phase, Change) %>%
+  pivot_wider(
+    names_from = Phase,
+    values_from = Change
+  ) %>%
+  left_join(
+    clinical_fmt %>%
+      filter(Phase == "difference") %>%
+      transmute(
+        Outcome,
+        `P value` = fmt_p(P_raw),
+        `Adjusted P value` = fmt_p(P_FDR)
+      ),
+    by = "Outcome"
+  ) %>%
+  transmute(
+    Outcome,
+    `Observation-phase change` = obs,
+    `Intervention-phase change` = int,
+    `Between-phase difference` = difference,
+    `P value`,
+    `Adjusted P value`
+  )
+
+clinical_order <- c(
+  "ALT, U/L",
+  "AST, U/L",
+  "GGT, U/L",
+  "Total cholesterol, mg/dL",
+  "LDL cholesterol, mg/dL",
+  "HDL cholesterol, mg/dL",
+  "Triglycerides, mg/dL"
+)
+
+clinical_rows <- clinical_rows %>%
+  arrange(match(Outcome, clinical_order))
+
+
+# ==========================================
+# 3. FASTING GLUCOSE + INSULIN
+# ==========================================
+
+# Add actual Q1/Q3 for insulin change scores
+insulin_quartiles <- tibble(
+  Variable = "Insulin",
+  Phase = c("obs", "int", "difference"),
+
+  Q1 = c(
+    quantile(N12_data$Insulin_change_obs, 0.25, na.rm = TRUE),
+    quantile(N12_data$Insulin_change_int, 0.25, na.rm = TRUE),
+    quantile(N12_data$Insulin_change_difference, 0.25, na.rm = TRUE)
+  ),
+
+  Q3 = c(
+    quantile(N12_data$Insulin_change_obs, 0.75, na.rm = TRUE),
+    quantile(N12_data$Insulin_change_int, 0.75, na.rm = TRUE),
+    quantile(N12_data$Insulin_change_difference, 0.75, na.rm = TRUE)
+  )
+)
+
+metabolic_fmt <- original_metabolic %>%
+  left_join(
+    insulin_quartiles,
+    by = c("Variable", "Phase")
+  ) %>%
+  mutate(
+    Outcome = recode(
+      Variable,
+      Glucose = "Fasting glucose, mg/dL",
+      Insulin = "Fasting insulin, mU/mL"
+    )
+  ) %>%
+  rowwise() %>%
+  mutate(
+    Change = if (Method == "Paired t-test") {
+      fmt_mean_ci(Estimate, CI_lower, CI_upper)
+    } else {
+      fmt_median_iqr(Estimate, Q1, Q3)
+    }
+  ) %>%
+  ungroup()
+
+metabolic_rows <- metabolic_fmt %>%
+  select(Outcome, Phase, Change) %>%
+  pivot_wider(
+    names_from = Phase,
+    values_from = Change
+  ) %>%
+  left_join(
+    metabolic_fmt %>%
+      filter(Phase == "difference") %>%
+      transmute(
+        Outcome,
+        `P value` = fmt_p(P_raw),
+        `Adjusted P value` = fmt_p(P_Holm)
+      ),
+    by = "Outcome"
+  ) %>%
+  transmute(
+    Outcome,
+    `Observation-phase change` = obs,
+    `Intervention-phase change` = int,
+    `Between-phase difference` = difference,
+    `P value`,
+    `Adjusted P value`
+  ) %>%
+  arrange(match(
+    Outcome,
+    c(
+      "Fasting glucose, mg/dL",
+      "Fasting insulin, mU/mL"
+    )
+  ))
+
+
+# ==========================================
+# 4. PLASMA C15:0
+# ==========================================
+
+c15_fmt <- original_c15 %>%
+  mutate(
+    Phase_key = recode(
+      Phase,
+      "Observation" = "obs",
+      "Intervention" = "int",
+      "Difference between phase changes" = "difference"
+    ),
+
+    Change = fmt_mean_ci(
+      Mean_change,
+      CI_lower,
+      CI_upper,
+      digits = 2
+    )
+  )
+
+c15_rows <- c15_fmt %>%
+  select(Phase_key, Change) %>%
+  pivot_wider(
+    names_from = Phase_key,
+    values_from = Change
+  ) %>%
+  mutate(
+    Outcome = "Plasma C15:0, μg/mL",
+
+    `P value` = fmt_p(
+      original_c15$P_raw[
+        original_c15$Phase == "Difference between phase changes"
+      ]
+    ),
+
+    `Adjusted P value` = fmt_p(
+      original_c15$P_Holm[
+        original_c15$Phase == "Difference between phase changes"
+      ]
+    )
+  ) %>%
+  transmute(
+    Outcome,
+    `Observation-phase change` = obs,
+    `Intervention-phase change` = int,
+    `Between-phase difference` = difference,
+    `P value`,
+    `Adjusted P value`
+  )
+
+
+# ==========================================
+# FINAL TABLE 2
+# ==========================================
+
+table2_final <- bind_rows(
+  primary_rows,
+  clinical_rows,
+  metabolic_rows,
+  c15_rows
+)
+
+table2_final
+```
+
+
+## Table 3: Original-Protocol Covariate Screening
+```{r}
+# ==========================================
+# TABLE 3
+# ORIGINAL-PROTOCOL COVARIATE SCREENING
+# BETWEEN-PHASE DIFFERENCE
+# ==========================================
+
+fmt_p <- function(p) {
+  ifelse(
+    p < 0.001,
+    "<0.001",
+    sprintf("%.3f", p)
+  )
+}
+
+fmt_cor <- function(method, r) {
+  ifelse(
+    method == "Spearman",
+    paste0("\u03c1 = ", sprintf("%+.2f", r)),
+    paste0("r = ", sprintf("%+.2f", r))
+  )
+}
+
+
+# --------------------------
+# Body composition
+# --------------------------
+
+table3_body <- bodycomp_cor_results %>%
+  filter(Phase == "difference") %>%
+  mutate(
+    Domain = "Body composition",
+    Covariate = case_when(
+      Variable == "Height"    ~ "Height",
+      Variable == "Weight"    ~ "Weight",
+      Variable == "BMI"       ~ "BMI",
+      Variable == "BMIZ"      ~ "BMI z-score",
+      Variable == "BFPercent" ~ "Body fat, %",
+      TRUE ~ Variable
+    ),
+    Correlation = fmt_cor(Method, Correlation),
+    `P value` = fmt_p(P_raw),
+    `Adjusted P value` = fmt_p(P_FDR)
+  ) %>%
+  select(
+    Domain,
+    Covariate,
+    N,
+    Correlation,
+    `P value`,
+    `Adjusted P value`
+  )
+
+
+# --------------------------
+# Dietary intake
+# --------------------------
+
+table3_ndsr <- NDSR_results %>%
+  filter(Phase == "difference") %>%
+  mutate(
+    Domain = "Dietary intake",
+    Covariate = case_when(
+      Nutrient == "Energy"      ~ "Total energy",
+      Nutrient == "Fat"         ~ "Total fat",
+      Nutrient == "Carb"        ~ "Total carbohydrate",
+      Nutrient == "Protein"     ~ "Total protein",
+      Nutrient == "Cholesterol" ~ "Dietary cholesterol",
+      Nutrient == "SFA"         ~ "Saturated fat",
+      Nutrient == "Fructose"    ~ "Fructose",
+      TRUE ~ Nutrient
+    ),
+    Correlation = fmt_cor(Method, Correlation),
+    `P value` = fmt_p(P_raw),
+    `Adjusted P value` = fmt_p(P_FDR)
+  ) %>%
+  select(
+    Domain,
+    Covariate,
+    N,
+    Correlation,
+    `P value`,
+    `Adjusted P value`
+  )
+
+
+# --------------------------
+# Sugar-sweetened beverages
+# --------------------------
+
+table3_ssb <- ssb_results %>%
+  filter(Comparison == "Difference between phase changes") %>%
+  transmute(
+    Domain = "Beverage intake",
+    Covariate = "Sugar-sweetened beverage intake",
+    N = sum(
+      complete.cases(
+        N12_data$SSB_change_difference,
+        N12_data$change_difference
+      )
+    ),
+    Correlation = paste0(
+      "\u03c1 = ",
+      sprintf("%+.2f", Spearman_rho)
+    ),
+    `P value` = fmt_p(P_raw),
+    `Adjusted P value` = fmt_p(P_Holm)
+  )
+
+
+# --------------------------
+# Combine
+# --------------------------
+
+table3_final <- bind_rows(
+  table3_body,
+  table3_ndsr,
+  table3_ssb
+)
+
+table3_final
+```
+
+# Reproducibility Information
+
+```{r}
+sessionInfo()
+```
+
+
